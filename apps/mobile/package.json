@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:ios": "node ios/build.mjs",
     "start": "node --experimental-strip-types server/host.mjs",
     "test": "node --experimental-strip-types --test test/*.test.mjs",
     "apk": "pwsh -NoProfile -File android/build.ps1"

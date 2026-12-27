@@ -1,0 +1,12 @@
+// Update this prefix to match your signing team before installing on a device.
+WORKY_BUNDLE_ID = dev.sirin.worky.mobile
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+SWIFT_VERSION = 5.0
+SWIFT_STRICT_CONCURRENCY = minimal
+TARGETED_DEVICE_FAMILY = 1
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+SUPPORTS_MACCATALYST = NO
+MARKETING_VERSION = 0.2.0
+CURRENT_PROJECT_VERSION = 1
+CODE_SIGN_STYLE = Automatic
+#include? "Signing.local"

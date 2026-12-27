@@ -72,6 +72,7 @@ function draft() {
 function setting() {
   save('prefs', prefs)
   document.documentElement.dataset.theme = prefs.theme
+  if (native?.platform === 'ios') native.theme(prefs.theme)
 }
 function toast(t) {
   const el = document.querySelector('#toast')
@@ -123,12 +124,14 @@ function join() {
       ? 'PC에서 Worky 사이드바 하단의 휴대폰 아이콘을 누르고 모바일 연결을 켜세요. 기기 추가를 누르면 QR 코드가 나타납니다.'
       : mode === 'link'
         ? 'PC에서 복사한 연결 링크를 붙여넣으세요. 링크는 5분 동안 한 번만 쓸 수 있어요.'
-        : 'USB 또는 별도로 설정한 HTTPS 연결에 사용합니다. PC의 모바일 브리지에서 일회용 코드를 발급하세요.'
+        : native?.platform === 'ios'
+          ? '별도 HTTPS 연결용입니다. PC의 모바일 브리지에서 일회용 코드를 발급하세요.'
+          : 'USB 또는 별도로 설정한 HTTPS 연결에 사용합니다. PC의 모바일 브리지에서 일회용 코드를 발급하세요.'
   const direct =
     (native
       ? '<label>PC 주소<input type="url" id="address" value="' +
         esc(address()) +
-        '" autocapitalize="none" spellcheck="false"></label>'
+        '" placeholder="https://worky.example.com" autocapitalize="none" spellcheck="false"></label>'
       : '') +
     '<label>연결 코드<input type="password" autocomplete="off" id="pair" placeholder="PC에 표시된 일회용 코드"></label>'
   return (
@@ -988,6 +991,7 @@ async function sync(force = false, trees = false) {
       (data.same || (state.instance === data.instance && state.revision === data.revision))
     ) {
       if (section === 'settings' && !modal) render()
+      if (native?.platform === 'ios') report()
       return
     }
     const done = f?.busy && !data.active?.busy
@@ -1147,7 +1151,7 @@ async function perform(key) {
       return
     case 'disconnect':
       if (!preview()) await api('forget').catch(() => {})
-      clear()
+      await clear()
       location.reload()
       return
     case 'scan':
@@ -1170,10 +1174,10 @@ async function perform(key) {
       setting()
       break
     case 'notify': {
-      if (!native) throw Error('설치된 갤럭시 앱에서 설정할 수 있어요.')
+      if (!native) throw Error('설치된 모바일 앱에서 설정할 수 있어요.')
       prefs.notify = !prefs.notify
       setting()
-      if (prefs.notify) native.enableAlerts()
+      if (prefs.notify) await native.enableAlerts()
       report()
       break
     }
@@ -1345,11 +1349,20 @@ async function perform(key) {
       d.photo = ''
       break
     case 'photo':
-      document.querySelector('#photo').click()
+      if (native?.platform === 'ios') {
+        const who = id
+        render()
+        const photo = await native.photo()
+        if (photo && drafts.get(who) === d) {
+          d.photo = photo
+          if (id === who) render('draft')
+        }
+        return
+      } else document.querySelector('#photo').click()
       break
     case 'voice': {
       if (native) {
-        native.dictate(id)
+        await native.dictate(id)
         break
       }
       const Speech = window.SpeechRecognition || window.webkitSpeechRecognition
@@ -1483,6 +1496,9 @@ window.workyVoice = (who, text) => {
     d.text += (d.text ? ' ' : '') + text
     if (id === who) render('draft')
   }
+}
+window.workyResume = () => {
+  if (!preview() && !loading && !sending) sync(true)
 }
 window.workyBack = () => {
   const used = back()

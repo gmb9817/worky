@@ -146,7 +146,7 @@ export function MobileDialog() {
                 {state.offer && seconds ? (
                   <>
                     <img width="220" height="220" src={state.offer.qr} alt="Worky 기기 등록 QR 코드" />
-                    <strong>갤럭시에서 QR 코드를 스캔하세요</strong>
+                    <strong>휴대폰에서 Worky로 QR 코드를 스캔하세요</strong>
                     <span class="dialog-detail">
                       한 번만 사용 가능 · {Math.floor(seconds / 60)}분 {seconds % 60}초 남음
                     </span>

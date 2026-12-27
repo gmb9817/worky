@@ -1,4 +1,6 @@
-# Worky Mobile · 갤럭시 개발 빌드
+# Worky Mobile · 갤럭시 및 iPhone 개발 빌드
+
+iPhone은 [iOS 프로젝트와 빌드 안내](ios/README.md)를 참조한다. 두 앱은 대화·터미널 화면과 PC의 기기 등록 절차를 공유한다. 아래 설치 및 USB 개발 절차는 갤럭시용이다.
 
 Android 9 이상과 최신 Android System WebView를 대상으로 한다. Android 앱은 WebView와 Java 기기 기능을 사용한다. 데스크톱 사이드바에서 모바일 연결을 관리하며 두 앱이 테마와 로고를 공유한다.
 
