@@ -12,6 +12,7 @@ import { bridge } from '../server/host.mjs'
 import { Terminals } from '../server/worky.mjs'
 import { browse, changes, diff, worktrees } from '../server/files.mjs'
 import { codexModels, claudeModels, Codex, Gemini } from '../server/providers.mjs'
+import { chooseModel, sendDraft } from '../web/draft.js'
 
 const sample = { id: 'example', efforts: ['medium', 'high'], default: 'medium', image: true }
 const msg = { model: sample.id, effort: 'medium', text: '한글 입력', mode: 'start' }
@@ -75,6 +76,23 @@ test('one conversation continues after completion; steering, FIFO, stop and canc
     ['한글 입력', '바로 적용', '다음', '이어서'],
   )
 })
+test('a delayed send clears only the submitted draft fields', async () => {
+  const draft = { ...msg, mode: 'queue', ref: { text: 'first' }, photo: 'photo1' }
+  const response = Promise.withResolvers()
+  const sending = sendDraft(draft, false, (payload) => {
+    assert.deepEqual(payload, { ...msg, text: 'first\n\n' + msg.text, photo: 'photo1' })
+    return response.promise
+  })
+  const next = { ...draft, text: 'next', ref: { text: 'second' }, photo: 'photo2', mode: 'steer' }
+  Object.assign(draft, next)
+  response.resolve()
+  await sending
+  assert.deepEqual(draft, next)
+  await assert.rejects(sendDraft(draft, true, () => Promise.reject(Error('offline'))), /offline/)
+  assert.deepEqual(draft, next)
+  await sendDraft(draft, true, async () => {})
+  assert.deepEqual(draft, { ...msg, text: '', mode: 'queue', ref: null, photo: '' })
+})
 test('approvals must refer to a live request and an offered decision', () => {
   const s = new Session({})
   let result
@@ -124,6 +142,44 @@ test('ACP only offers a thought level for the active model and applies it before
   assert.equal(calls[0].params.value, 'high')
   assert.equal(calls[1].method, 'session/prompt')
 })
+test('ACP model selection waits for the queued turn and stays immediate when idle', async () => {
+  for (const agent of ['gemini', 'agy']) {
+    const s = new Session({ agent, busy: true, model: 'm1', effort: 'high' })
+    const g = new Gemini()
+    s.driver = g
+    g.ctx = s
+    const options = [
+      { category: 'model', id: 'model', currentValue: 'm1', options: [{ value: 'm1' }, { value: 'm2' }] },
+      { category: 'thought_level', id: 'level', currentValue: 'high', options: [{ value: 'high' }] },
+    ]
+    s.models = g.configure(options)
+    const calls = []
+    g.rpc = {
+      async ask(method, params) {
+        calls.push([method, params.value])
+        if (method === 'session/prompt') return { stopReason: 'end_turn' }
+        return { configOptions: [{ ...options[0], currentValue: params.value }, options[1]] }
+      },
+    }
+    const choose = async (model) => {
+      await g.choose(model)
+      return s.view()
+    }
+    const draft = { model: 'm1', effort: 'high', text: 'next', mode: 'queue' }
+    await chooseModel(draft, s.view(), s.models[1], choose)
+    assert.equal(draft.effort, '')
+    await sendDraft(draft, s.busy, (payload) => s.send(payload))
+    assert.equal(s.queue[0].model, 'm2')
+    assert.equal(s.model, 'm1')
+    assert.deepEqual(calls, [])
+    s.finish()
+    await wait(0)
+    assert.deepEqual(calls, [['session/set_config_option', 'm2'], ['session/prompt', undefined]])
+    await chooseModel(draft, s.view(), s.models[0], choose)
+    assert.equal(s.model, 'm1')
+    assert.equal(draft.effort, 'high')
+  }
+})
 test('Codex sends selected effort and exact active turn, Gemini maps offered permission IDs', async () => {
   const c = new Session({ remote: 'thread1', busy: true })
   const driver = new Codex()
@@ -169,6 +225,17 @@ async function repo(t) {
   run('-c', 'user.name=Worky', '-c', 'user.email=test@example.org', 'commit', '-m', 'fixture')
   return dir
 }
+test('bare repositories expose only their linked working directories', async (t) => {
+  const cwd = await repo(t)
+  const bare = join(cwd, 'mirror.git')
+  const linked = join(cwd, 'linked')
+  execFileSync('git', ['clone', '--bare', '--quiet', cwd, bare], { windowsHide: true })
+  assert.deepEqual(await worktrees([bare]), [])
+  execFileSync('git', ['-C', bare, 'worktree', 'add', '--quiet', '-b', 'bare', linked], { windowsHide: true })
+  const trees = await worktrees([bare])
+  assert.deepEqual(trees.map((t) => t.branch), ['bare'])
+  assert.deepEqual((await changes(trees[0].cwd)).files, [])
+})
 test('diff, worktree and repository containment', async (t) => {
   const cwd = await repo(t)
   await writeFile(join(cwd, 'a.txt'), 'two\n')

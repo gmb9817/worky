@@ -1,6 +1,7 @@
 import { agent, action, button as btn, esc, icon, logo, names } from './icons.js'
 import { api, connected, pair, clear, enterDemo, preview, native, address, route } from './api.js'
 import { decodeLink } from './pairing.js'
+import { chooseModel, sendDraft } from './draft.js'
 import * as terminal from './terminal.js'
 const root = document.querySelector('#wg2-screen')
 const wide = matchMedia('(min-width:800px)')
@@ -1044,6 +1045,7 @@ async function change(op, extra = {}) {
     choice(f)
   }
   await sync(true)
+  return result
 }
 function leave() {
   if (liveTerminal) {
@@ -1097,25 +1099,11 @@ async function send() {
     await perform(cmd[2])
     return
   }
-  const mode = f.busy ? d.mode : 'start'
-  const message = (d.ref ? d.ref.text + '\n\n' : '') + text
-  const sent = d.text,
-    previous = id
+  const previous = id
   sending = true
   update()
   try {
-    const result = await api('send', {
-      id,
-      text: message,
-      model: d.model,
-      effort: d.effort,
-      mode,
-      photo: d.photo,
-    })
-    if (d.text === sent) d.text = ''
-    d.ref = null
-    d.photo = ''
-    d.mode = 'queue'
+    const result = await sendDraft(d, f.busy, (payload) => api('send', { id, ...payload }))
     if (id === previous) f = result
     await sync(true)
   } finally {
@@ -1258,25 +1246,9 @@ async function perform(key) {
     case 'level':
       d.effort = arg
       break
-    case 'choose': {
-      const m = f.models[n]
-      if (!preview() && ['gemini', 'agy'].includes(f.agent)) {
-        await change('choose', { model: m.id })
-        d.model = f.model
-        d.effort = f.effort
-        break
-      }
-      d.model = m.id
-      d.effort = m.efforts.includes(d.effort)
-        ? d.effort
-        : m.efforts.includes(m.default)
-          ? m.default
-          : m.efforts.includes('medium')
-            ? 'medium'
-            : m.efforts[0] || ''
-      if (!m.image) d.photo = ''
+    case 'choose':
+      await chooseModel(d, f, f.models[n], preview() ? null : (model) => change('choose', { model }))
       break
-    }
     case 'steps':
       steps = !steps
       break

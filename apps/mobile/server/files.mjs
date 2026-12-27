@@ -19,8 +19,9 @@ export async function worktrees(roots) {
   for (const root of roots) {
     const list = await git(root, 'worktree', 'list', '--porcelain', '-z')
     for (const record of list.split('\0\0')) {
-      if (!record.startsWith('worktree ') || record.includes('\0bare\0')) continue
+      if (!record.startsWith('worktree ')) continue
       const [line, ...props] = record.split('\0')
+      if (props.includes('bare')) continue
       const cwd = await realpath(line.slice(9)).catch(() => null)
       if (!cwd) continue
       const branch = props.find((x) => x.startsWith('branch '))?.slice(18) || 'HEAD'
