@@ -115,11 +115,12 @@ export class Session {
   }
   async send(input) {
     if (!this.driver) throw Error('연결을 먼저 복구하세요.')
+    if (this.choosing) throw Error('모델 변경이 끝난 뒤 전송하세요.')
     const { model, effort, text, photo, mode } = input
     const m = { model, effort, text, photo, id: randomUUID() }
     this.validate(m)
     if (this.busy) {
-      if (mode === 'queue' && this.queue.length < 8) {
+      if (mode === 'queue' && !this.stopping && this.queue.length < 8) {
         this.queue.push(m)
         this.touch()
         return
@@ -138,19 +139,30 @@ export class Session {
       return
     }
     if (mode !== 'start') throw Error('현재 작업이 끝났어요. 다시 확인 후 전송하세요.')
+    await this.start(m, false)
+  }
+  async start(m, queued) {
+    const driver = this.driver
     this.busy = true
-    this.starting = true
+    this.starting = m.id
     this.stopping = false
-    this.model = model
-    this.effort = effort
     this.message(m)
     try {
-      await this.driver.start(m)
+      // ACP only advertises the current model's thought levels. Reserve this
+      // turn before switching models so no other send can pass it in the queue.
+      if (driver.selectModel) await driver.selectModel(m.model)
+      if (this.starting !== m.id || driver !== this.driver) return
+      if (queued || driver.selectModel) this.validate(m)
+      this.model = m.model
+      this.effort = m.effort
+      this.touch()
+      await driver.start(m)
     } catch (err) {
-      this.finish(err.message)
-      throw err
+      if (this.starting === m.id)
+        this.finish(queued ? '예약 요청을 시작하지 못했어요. ' + err.message : err.message)
+      if (!queued) throw err
     } finally {
-      this.starting = false
+      if (this.starting === m.id) this.starting = false
     }
   }
   message(m) {
@@ -221,6 +233,7 @@ export class Session {
   finish(error) {
     if (!this.busy) return
     this.busy = false
+    this.starting = false
     this.pending = []
     this.listeners.clear()
     if (error || this.stopping) {
@@ -229,7 +242,7 @@ export class Session {
     }
     this.touch()
     const next = this.queue.shift()
-    if (next) this.send({ ...next, mode: 'start' }).catch(() => {})
+    if (next) void this.start(next, true)
   }
   exit(err) {
     this.driver = null

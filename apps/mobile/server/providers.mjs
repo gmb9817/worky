@@ -173,6 +173,7 @@ export class Codex {
     this.opened = true
   }
   async start(m) {
+    const starting = this.ctx.starting
     if (!this.opened) await this.open(m)
     const result = await this.rpc.ask('turn/start', {
       threadId: this.ctx.remote,
@@ -180,7 +181,7 @@ export class Codex {
       model: m.model,
       ...(m.effort ? { effort: m.effort } : {}),
     })
-    if (this.ctx.busy) this.turn = result.turn.id
+    if (this.ctx.busy && this.ctx.starting === starting) this.turn = result.turn.id
   }
   steer(m) {
     return this.rpc.ask('turn/steer', {
@@ -276,20 +277,35 @@ export class Gemini {
       configId: option.id,
       value,
     })
-    this.ctx.models = this.configure(result.configOptions)
-    this.ctx.touch()
+    this.updateOptions(result.configOptions)
   }
-  async choose(model) {
-    if (this.ctx.busy) throw Error('모델은 작업이 끝난 뒤 변경하세요.')
-    if (!this.ctx.models.some((m) => m.id === model)) throw Error('지원하지 않는 모델입니다.')
-    if (this.modelOption) await this.setOption(this.modelOption, model)
-    else if (this.model !== model) {
-      await this.rpc.ask('session/set_model', { sessionId: this.ctx.remote, modelId: model })
-      this.model = model
-    }
+  updateOptions(options) {
+    this.ctx.models = this.configure(options)
     this.ctx.model = this.model
     this.ctx.effort = this.effortOption?.currentValue || ''
     this.ctx.touch()
+  }
+  async selectModel(model) {
+    if (!this.ctx.models.some((m) => m.id === model)) throw Error('지원하지 않는 모델입니다.')
+    if (this.model === model) return
+    if (this.modelOption) {
+      await this.setOption(this.modelOption, model)
+      if (this.model !== model) throw Error('선택한 모델로 변경하지 못했어요.')
+      return
+    }
+    await this.rpc.ask('session/set_model', { sessionId: this.ctx.remote, modelId: model })
+    this.model = this.ctx.model = model
+    this.ctx.effort = ''
+    this.ctx.touch()
+  }
+  async choose(model) {
+    if (this.ctx.busy || this.ctx.choosing) throw Error('모델은 작업이 끝난 뒤 변경하세요.')
+    this.ctx.choosing = true
+    try {
+      await this.selectModel(model)
+    } finally {
+      this.ctx.choosing = false
+    }
   }
   async init(ctx) {
     this.ctx = ctx
@@ -329,15 +345,11 @@ export class Gemini {
   }
   async start(m) {
     const sessionId = this.ctx.remote
-    if (m.model !== this.model) {
-      if (this.modelOption) await this.setOption(this.modelOption, m.model)
-      else {
-        await this.rpc.ask('session/set_model', { sessionId, modelId: m.model })
-        this.model = m.model
-      }
-    }
-    if (m.effort && this.effortOption && m.effort !== this.effortOption.currentValue)
+    if (m.effort && this.effortOption && m.effort !== this.effortOption.currentValue) {
       await this.setOption(this.effortOption, m.effort)
+      if (this.effortOption?.currentValue !== m.effort || this.model !== m.model)
+        throw Error('선택한 모델과 생각 수준을 적용하지 못했어요.')
+    }
     const prompt = [{ type: 'text', text: m.text }]
     if (m.photo)
       prompt.push({ type: 'image', mimeType: m.photo.split(';')[0].slice(5), data: m.photo.split(',')[1] })
@@ -380,10 +392,7 @@ export class Gemini {
     }
     if (this.loading || method !== 'session/update' || p.sessionId !== c.remote) return
     const u = p.update
-    if (u.sessionUpdate === 'config_option_update') {
-      c.models = this.configure(u.configOptions)
-      c.touch()
-    }
+    if (u.sessionUpdate === 'config_option_update') this.updateOptions(u.configOptions)
     if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') c.delta(u.content.text)
     if (u.sessionUpdate.startsWith('tool_call')) c.step(u.toolCallId, u.title, u.status)
   }

@@ -63,6 +63,8 @@ let steps = false,
   sending = false,
   liveTerminal = false,
   navigation = 0,
+  changesRequest = 0,
+  photoDraft,
   toastTimer,
   polling = false,
   epoch = 0
@@ -403,7 +405,7 @@ function create() {
     '<b>작업할 곳을 선택하세요</b></div>' +
     '<label>' +
     icon('branch') +
-    '워크트리<select id="tree">' +
+    '워크트리<select id="tree"' + (loading ? ' disabled' : '') + '>' +
     options(
       state.trees.map((t) => t.project + ' · ' + t.branch),
       treeIndex,
@@ -411,11 +413,11 @@ function create() {
     '</select></label>' +
     '<label>' +
     mark({ agent: agents[agentIndex] }) +
-    '에이전트<select id="agent">' +
+    '에이전트<select id="agent"' + (loading ? ' disabled' : '') + '>' +
     options(names, agentIndex) +
     '</select></label>' +
     '<p class="notice">PC에서 선택한 에이전트의 모델과 지원 기능을 확인합니다. 첫 요청은 대화를 연 뒤 보낼 수 있어요.</p>' +
-    btn('create', loading ? '에이전트에 연결 중…' : '대화 열기', 'primary', '', loading || offline) +
+    btn('create', loading ? '에이전트에 연결 중…' : '대화 열기', 'primary', '', loading || offline || !state.trees[treeIndex]) +
     '</div>'
   )
 }
@@ -474,13 +476,7 @@ function approval(r) {
             (q, i) =>
               '<label>' +
               esc(q.question) +
-              '<input id="a' +
-              i +
-              '" list="l' +
-              i +
-              '"><datalist id="l' +
-              i +
-              '">' +
+              `<input id="a-${r.key}-${i}" list="l-${r.key}-${i}"><datalist id="l-${r.key}-${i}">` +
               (q.options || []).map((o) => '<option value="' + esc(o.label) + '">').join('') +
               '</datalist></label>',
           )
@@ -610,7 +606,8 @@ function timeline() {
     .join('')
 }
 function chat() {
-  if (!f) return '<div class="empty">' + logo + '<b>대화를 선택하세요</b></div>'
+  if (!f) return header('대화') + '<div class="empty">' + logo +
+    (offline ? '대화를 불러올 수 없어요.' : '대화를 불러오는 중…') + '</div>'
   const heading =
     (!wide.matches ? action('back', 'back', '대화 목록') : '') +
     btn(
@@ -902,9 +899,10 @@ function render(focus = '', end = false) {
   const offset = pane?.scrollTop || 0
   const bottom = pane && pane.scrollHeight - pane.clientHeight - offset < 32
   const sideOffset = root.querySelector('#rows')?.scrollTop || 0
+  const answers = new Map([...root.querySelectorAll('.approval input')].map((el) => [el.id, el.value]))
   const active = document.activeElement
   const saved =
-    active?.id === 'draft' || active?.id === 'search'
+    active?.id === 'draft' || active?.id === 'search' || answers.has(active?.id)
       ? [active.id, active.selectionStart, active.selectionEnd]
       : null
   const valid = connected()
@@ -934,6 +932,7 @@ function render(focus = '', end = false) {
     '</div>' +
     (modal && valid ? sheet() : '')
   if (modal) root.querySelectorAll('.column').forEach((el) => (el.inert = true))
+  for (const el of root.querySelectorAll('.approval input')) el.value = answers.get(el.id) || ''
   const input = root.querySelector('#draft')
   if (input) grow(input)
   const rowsEl = root.querySelector('#rows')
@@ -962,11 +961,25 @@ function update() {
   grow(el)
   root.querySelector('[data-do="send"]').disabled = sending || ime || offline || !el.value.trim()
 }
+// Object identity changes on every sync. Compare the route and the actual
+// workspace, including a generation for navigating away and back to the same ID.
+function pageContext() {
+  const nav = navigation
+  const origin = page
+  const cwd = () => (page === 'new' ? state.trees[treeIndex] : f || state.trees[treeIndex])?.cwd
+  const target = { id, cwd: cwd() }
+  const current = () =>
+    nav === navigation && page === origin && id === target.id && cwd() === target.cwd
+  return { target, current }
+}
 async function refreshChanges() {
-  const before = id
-  if (!id || !f) return
-  const result = await api('changes', { id, cwd: f.cwd })
-  if (before === id) changed = result.files
+  if (!id || !f) return false
+  const request = ++changesRequest
+  const { target } = pageContext()
+  const result = await api('changes', target)
+  if (request !== changesRequest || target.id !== id || target.cwd !== f?.cwd) return false
+  changed = result.files
+  return true
 }
 function report() {
   if (preview()) return
@@ -1012,9 +1025,9 @@ async function sync(force = false, trees = false) {
     }
     report()
     if (done || (force && page === 'thread')) await refreshChanges().catch(error)
-    if (req === epoch && !ime && !modal && !root.querySelector('.approval input:focus')) render()
+    if (req === epoch && !ime && !modal) render()
   } catch (e) {
-    if (req !== epoch) return
+    if (req !== epoch || (requestedId !== id && connected())) return
     if (!offline || force) error(e)
     offline = true
     if (!connected()) {
@@ -1039,8 +1052,10 @@ async function open(key) {
   page = 'thread'
   steps = false
   changed = []
+  changesRequest++
+  render()
   await sync(true)
-  if (f) render('', true)
+  if (id === key && f && page === 'thread') render('', true)
 }
 async function change(op, extra = {}) {
   const before = id
@@ -1057,13 +1072,15 @@ function leave() {
   if (liveTerminal) {
     terminal.dispose()
     liveTerminal = false
+    if (page === 'pty') page = f ? 'thread' : 'list'
   }
   modal = ''
 }
 function back() {
   const dismiss = !!modal
+  const terminalOpen = liveTerminal
   leave()
-  if (dismiss) {
+  if (dismiss || terminalOpen) {
     render()
     return true
   }
@@ -1089,7 +1106,9 @@ function back() {
   return true
 }
 async function files(name) {
-  const data = await api('files', { id, cwd: f.cwd, path: name })
+  const { target, current } = pageContext()
+  const data = await api('files', { ...target, path: name })
+  if (!current()) return
   dir = name
   directory = data
   page = 'files'
@@ -1121,16 +1140,11 @@ async function send() {
 }
 
 async function showTerminal(sessionId) {
-  const nav = navigation
-  const origin = page
-  const cwd = () => (f || state.trees[treeIndex])?.cwd
-  const target = { id, cwd: cwd(), sessionId }
-  const current = () =>
-    nav === navigation && page === origin && id === target.id && cwd() === target.cwd
+  const { target, current } = pageContext()
   render()
   let result
   try {
-    result = state.pty ? await api('terminal', target) : { sessions: [] }
+    result = state.pty ? await api('terminal', { ...target, sessionId }) : { sessions: [] }
   } catch (e) {
     if (current()) throw e
     return
@@ -1252,11 +1266,13 @@ async function perform(key) {
       break
     case 'create': {
       if (loading) return
+      const { target, current } = pageContext()
       loading = true
       render()
       try {
-        const result = await api('create', { cwd: state.trees[treeIndex].cwd, agent: agents[agentIndex] })
-        await open(result.id)
+        const result = await api('create', { cwd: target.cwd, agent: agents[agentIndex] })
+        if (current()) await open(result.id)
+        else await sync(true)
       } finally {
         loading = false
       }
@@ -1317,18 +1333,23 @@ async function perform(key) {
     case 'answer': {
       const questions = f.pending.find((x) => x.key === arg).questions
       const answers = Object.fromEntries(
-        questions.map((q, i) => [q.id, { answers: [root.querySelector('#a' + i).value] }]),
+        questions.map((q, i) => [q.id, { answers: [root.querySelector(`#a-${arg}-${i}`).value] }]),
       )
       await change('answer', { key: arg, value: answers })
       return
     }
-    case 'review':
-      await refreshChanges()
+    case 'review': {
+      const { current } = pageContext()
+      if (!(await refreshChanges()) || !current()) return
       page = 'review'
       break
+    }
     case 'diff': {
-      diffPath = changed[n].name
-      const data = await api('diff', { id, cwd: f.cwd, path: diffPath })
+      const { target, current } = pageContext()
+      const path = changed[n].name
+      const data = await api('diff', { ...target, path })
+      if (!current()) return
+      diffPath = path
       patch = data.text
       picked = -1
       page = 'diff'
@@ -1372,7 +1393,10 @@ async function perform(key) {
           if (id === who) render('draft')
         }
         return
-      } else document.querySelector('#photo').click()
+      } else {
+        photoDraft = d
+        document.querySelector('#photo').click()
+      }
       break
     case 'voice': {
       if (native) {
@@ -1409,8 +1433,9 @@ async function perform(key) {
     case 'write': {
       const el = root.querySelector('#tty')
       if (/[\x00-\x1f\x7f]/.test(el.value)) throw Error('제어 문자는 특수키로 보내세요.')
-      await terminal.key(el.value)
-      el.value = ''
+      const sent = el.value
+      await terminal.key(sent)
+      if (el.value === sent) el.value = ''
       return
     }
     case 'plus':
@@ -1423,12 +1448,16 @@ async function perform(key) {
 root.addEventListener('click', (e) => {
   const b = e.target.closest('[data-do]')
   const key = b?.dataset.do || (e.target.classList.contains('floating') ? 'close' : '')
-  if (key && !b?.disabled)
-    perform(key).catch((e) => {
+  if (key && !b?.disabled) {
+    const action = perform(key)
+    const nav = navigation
+    action.catch((e) => {
+      if (nav !== navigation) return
       modal = ''
       render()
       error(e)
     })
+  }
 })
 root.addEventListener('input', (e) => {
   if (e.target.id === 'draft') {
@@ -1466,9 +1495,10 @@ root.addEventListener('keydown', (e) => {
 })
 document.querySelector('#photo').addEventListener('change', async (e) => {
   const file = e.target.files[0],
-    d = draft()
+    d = photoDraft
+  photoDraft = null
   e.target.value = ''
-  if (!file) return
+  if (!file || !d) return
   try {
     if (!file.type.startsWith('image/') || file.size > 20000000)
       throw Error('20 MB 이하의 사진을 선택하세요.')
@@ -1480,7 +1510,7 @@ document.querySelector('#photo').addEventListener('change', async (e) => {
     canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
     img.close()
     d.photo = canvas.toDataURL('image/jpeg', 0.83)
-    render('draft')
+    if (drafts.get(id) === d) render('draft')
   } catch (e) {
     error(e)
   }

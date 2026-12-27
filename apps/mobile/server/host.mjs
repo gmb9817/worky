@@ -29,6 +29,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
   const sessions = new Map()
   const instance = randomUUID()
   let revision = 0,
+    closed = false,
     timer
   function persist() {
     clearTimeout(timer)
@@ -40,6 +41,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     renameSync(cache + '.tmp', cache)
   }
   function touch() {
+    if (closed) return
     revision++
     if (!timer) timer = setTimeout(persist, 800)
   }
@@ -50,7 +52,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     process.env.WORKY_TOKEN_FILE,
   )
   function counts() {
-    const all = [...sessions.values()]
+    const all = [...sessions.values()].filter((s) => valid(s.cwd))
     return {
       running: all.filter((s) => s.busy).length,
       waiting: all.filter((s) => s.pending.length).length,
@@ -85,6 +87,10 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
           throw Error('프로젝트와 에이전트를 확인하세요.')
         const next = new Session({ cwd: b.cwd, agent: b.agent }, touch)
         await next.connect()
+        if (closed || !valid(next.cwd)) {
+          next.driver?.close()
+          throw Error('작업 폴더 연결이 종료됐어요.')
+        }
         sessions.set(next.id, next)
         touch()
         return next.view()
@@ -108,8 +114,10 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     switch (b.op) {
       case 'connect':
         await s.connect()
+        if (closed) s.driver?.close()
         break
       case 'choose':
+        if (!s.driver?.choose) throw Error('이 대화에서 모델을 변경할 수 없어요.')
         await s.driver.choose(b.model)
         break
       case 'send':
@@ -191,9 +199,13 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     for (const id of term.views.keys()) term.close(id)
   }
   server.on('close', () => {
+    closed = true
     devices.cancel()
-    for (const id of term.views.keys()) term.close(id)
-    for (const s of sessions.values()) s.driver?.close()
+    term.dispose()
+    for (const s of sessions.values()) {
+      s.queue = []
+      s.driver?.close()
+    }
     if (timer) persist()
   })
   return { server, issue: devices.issue, revoke }

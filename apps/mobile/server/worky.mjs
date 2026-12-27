@@ -9,9 +9,14 @@ export class Terminals {
     this.tokenFile = tokenFile
     this.views = new Map()
     this.enabled = !!tokenFile
-    setInterval(() => {
+    this.timer = setInterval(() => {
       for (const [id, v] of this.views) if (Date.now() - v.used > 45000) this.close(id)
     }, 15000).unref()
+  }
+  dispose() {
+    this.enabled = false
+    clearInterval(this.timer)
+    for (const id of this.views.keys()) this.close(id)
   }
   close(id) {
     const v = this.views.get(id)
@@ -33,7 +38,10 @@ export class Terminals {
     const ask = (method, params = {}) =>
       new Promise((resolve, reject) => {
         const id = ++serial
-        const t = setTimeout(() => reject(Error('workyd 응답 없음')), 8000)
+        const t = setTimeout(() => {
+          pending.delete(id)
+          reject(Error('workyd 응답 없음'))
+        }, 8000)
         pending.set(id, (r) => {
           clearTimeout(t)
           if (r.error) reject(Error(r.error.message))
@@ -41,18 +49,36 @@ export class Terminals {
         })
         ws.send(JSON.stringify({ id, method, params }))
       })
+    // Only a size owner can answer terminal queries. Keep the existing size
+    // and leave an attached desktop in control until it releases ownership.
+    const takeSize = async () => {
+      const { status, sizeOwner, cols, rows } = view.info
+      if (status !== 'running' || sizeOwner !== null || view.claiming || view.closed) return
+      view.claiming = true
+      try {
+        await ask('terminal.resize', { channel: view.channel, cols, rows })
+      } finally {
+        view.claiming = false
+      }
+    }
     ws.onmessage = ({ data }) => {
       if (typeof data === 'string') {
         const msg = JSON.parse(data)
         pending.get(msg.id)?.(msg)
         pending.delete(msg.id)
-        if (view.session && msg.data?.session?.id === view.session && msg.data.session.status === 'exited')
-          view.exited = true
+        if (view.session && msg.data?.session?.id === view.session) {
+          const previous = view.info.sizeOwner
+          view.info = msg.data.session
+          if (view.info.status === 'exited') view.exited = true
+          if (previous && !view.info.sizeOwner && this.views.has(id))
+            takeSize().catch(() => this.close(id))
+        }
         if (msg.event === 'session.closed' && msg.data.sessionId === view.session) view.exited = true
         return
       }
       const frame = decodeFrame(new Uint8Array(data))
       if (!frame) return
+      if (frame.type === 'output') view.end = frame.offset + frame.payload.length
       if (view.size > 2 * 1024 * 1024) {
         ws.close()
         return
@@ -70,6 +96,7 @@ export class Terminals {
       })
       ws.onclose = () => {
         view.closed = true
+        this.views.delete(id)
         for (const cb of pending.values()) cb({ error: { message: '터미널 연결 종료' } })
       }
       await ask('hello', {
@@ -88,17 +115,21 @@ export class Terminals {
           : sessions.find((s) => s.id === sessionId)
       if (!selected) throw Error('해당 작업 폴더에 세션이 없습니다.')
       view.session = selected.id
+      view.info = selected
       view.exited = selected.status === 'exited'
       const result = await ask('terminal.attach', { sessionId: selected.id, backlog: 256 * 1024 })
       view.channel = result.channel
+      view.head = result.head
+      await takeSize()
+      if (!this.enabled || view.closed) throw Error('터미널 연결이 종료됐어요.')
       this.views.set(id, view)
-      return { id, session: selected }
+      return { id, session: view.info, head: view.head }
     } catch (error) {
       ws.close()
       throw error
     }
   }
-  poll({ viewId, input, detach }) {
+  poll({ viewId, input, replies, detach }) {
     if (detach) {
       this.close(viewId)
       return {}
@@ -106,6 +137,14 @@ export class Terminals {
     const v = this.views.get(viewId)
     if (!v || v.closed) throw Error('터미널 연결이 끊겼어요. 다시 열어 주세요.')
     v.used = Date.now()
+    if (!v.exited && replies) {
+      for (const { offset, data } of replies) {
+        if (!Number.isSafeInteger(offset) || !(offset > v.head && offset <= v.end)) continue
+        if (typeof data !== 'string' || !data || Buffer.byteLength(data) > 65536)
+          throw Error('잘못된 터미널 응답입니다.')
+        v.ws.send(encodeFrame({ type: 'reply', channel: v.channel, offset, payload: Buffer.from(data) }))
+      }
+    }
     if (input) {
       if (v.exited) throw Error('이미 종료된 터미널입니다.')
       const payload = Buffer.from(input)

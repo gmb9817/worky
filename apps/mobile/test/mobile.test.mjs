@@ -10,6 +10,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { Session } from '../server/session.mjs'
 import { bridge } from '../server/host.mjs'
 import { Terminals } from '../server/worky.mjs'
+import { decodeFrame } from '../../../packages/protocol/src/frames.ts'
 import { browse, changes, diff, worktrees } from '../server/files.mjs'
 import { codexModels, claudeModels, Codex, Gemini } from '../server/providers.mjs'
 import { chooseModel, sendDraft } from '../web/draft.js'
@@ -180,6 +181,87 @@ test('ACP model selection waits for the queued turn and stays immediate when idl
     assert.equal(draft.effort, 'high')
   }
 })
+test('ACP restores the queued model before validating effort, including a following turn', async () => {
+  for (const agent of ['gemini', 'agy']) {
+    const s = new Session({ agent, busy: true, model: 'A', effort: 'low' })
+    const g = new Gemini()
+    s.driver = g
+    g.ctx = s
+    let model = 'A'
+    let level = 'low'
+    const options = () => [
+      { category: 'model', id: 'model', currentValue: model, options: [{ value: 'A' }, { value: 'B' }] },
+      {
+        category: 'thought_level', id: 'level', currentValue: level,
+        options: model === 'A' ? [{ value: 'low' }, { value: 'high' }] : [{ value: 'low' }],
+      },
+    ]
+    s.models = g.configure(options())
+    const prompts = []
+    g.rpc = {
+      async ask(method, params) {
+        if (method === 'session/prompt') {
+          prompts.push([model, level, params.prompt[0].text])
+          return { stopReason: 'end_turn' }
+        }
+        if (params.configId === 'model') {
+          model = params.value
+          level = 'low'
+        } else level = params.value
+        return { configOptions: options() }
+      },
+    }
+    await s.send({ mode: 'queue', model: 'B', text: 'one' })
+    await s.send({ mode: 'queue', model: 'A', effort: 'high', text: 'two' })
+    await s.send({ mode: 'queue', model: 'A', effort: 'low', text: 'three' })
+    s.finish()
+    assert.equal(s.busy, true)
+    await assert.rejects(s.send({ mode: 'start', model: 'B', text: 'overtake' }))
+    await wait(0)
+    assert.deepEqual(prompts, [['B', 'low', 'one'], ['A', 'high', 'two'], ['A', 'low', 'three']])
+    assert.equal(s.busy, false)
+    assert.equal(s.queue.length, 0)
+  }
+})
+test('queued validation failure is visible and does not leave a stuck queue', async () => {
+  const s = new Session({})
+  await s.connect(Fake)
+  await s.send(msg)
+  await s.send({ ...msg, mode: 'queue', text: 'retry this', effort: 'high' })
+  await s.send({ ...msg, mode: 'queue', text: 'later' })
+  s.models = [{ ...sample, efforts: ['medium'] }]
+  s.finish()
+  await wait(0)
+  assert.equal(s.messages.at(-2).text, 'retry this')
+  assert.match(s.messages.at(-1).text, /예약 요청.*생각 수준.*취소/)
+  assert.equal(s.busy, false)
+  assert.equal(s.queue.length, 0)
+  await s.send(msg)
+  assert.equal(s.driver.log.length, 2)
+})
+test('a late Codex start response cannot replace the next active turn ID', async () => {
+  const s = new Session({ remote: 'thread', models: [sample] })
+  const driver = new Codex()
+  driver.ctx = s
+  driver.opened = true
+  s.driver = driver
+  const first = Promise.withResolvers()
+  let starts = 0
+  driver.rpc = {
+    ask: async () => ++starts === 1 ? first.promise : { turn: { id: 'second' } },
+  }
+  const starting = s.send(msg)
+  await s.send({ ...msg, mode: 'queue' })
+  driver.handle({
+    method: 'turn/completed',
+    params: { threadId: 'thread', turn: { id: 'first', status: 'completed' } },
+  })
+  await wait(0)
+  first.resolve({ turn: { id: 'first' } })
+  await starting
+  assert.equal(driver.turn, 'second')
+  assert.equal(s.busy, true)
+})
 test('Codex sends selected effort and exact active turn, Gemini maps offered permission IDs', async () => {
   const c = new Session({ remote: 'thread1', busy: true })
   const driver = new Codex()
@@ -267,6 +349,21 @@ test('single-use pairing, authorized refresh, revocation', async (t) => {
   host.revoke()
   assert.equal((await request(key, 'sync')).status, 401)
 })
+test('terminal replies carry live output offsets and never become input frames', (t) => {
+  const term = new Terminals()
+  const sent = []
+  const ws = { send: (bytes) => sent.push(decodeFrame(bytes)), close() {} }
+  term.views.set('phone', { ws, channel: 7, events: [], head: 80, end: 104 })
+  t.after(() => term.dispose())
+  term.poll({
+    viewId: 'phone',
+    replies: [80, 100, 105].map((offset) => ({ offset, data: '\x1b[2;8R' })),
+  })
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0], {
+    type: 'reply', channel: 7, offset: 100, payload: new TextEncoder().encode('\x1b[2;8R'),
+  })
+})
 const exe = resolve('dist', process.platform === 'win32' ? 'workyd.exe' : 'workyd')
 test(
   'workyd live terminal receives explicit input and survives detach',
@@ -281,8 +378,14 @@ test(
     const addr = String(data).match(/127\.0\.0\.1:\d+/)?.[0]
     assert.ok(addr)
     const term = new Terminals('ws://' + addr + '/v1/ws', join(config, 'token'))
+    t.after(() => term.dispose())
     const view = await term.open(cwd, 'new')
-    t.after(() => term.close(view.id))
+    const info = async () => (await term.open(cwd)).sessions.find((s) => s.id === view.session.id)
+    const owner = (await info()).sizeOwner
+    assert.ok(owner)
+    const viewer = await term.open(cwd, view.session.id)
+    assert.equal((await info()).sizeOwner, owner)
+    term.close(viewer.id)
     await wait(700)
     term.poll({ viewId: view.id, input: 'echo WORKY_MOBILE_CHECK\r' })
     let output = ''
