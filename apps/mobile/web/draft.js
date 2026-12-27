@@ -12,13 +12,20 @@ export async function chooseModel(draft, session, model, choose) {
   if (!model.image) draft.photo = ''
 }
 
-export async function sendDraft(draft, busy, send) {
-  const { text, ref, photo, model, effort, mode } = draft
+// A queued turn can replace the active one without an intervening idle state.
+// Use the live selection for steering and keep the draft's own selection for later.
+export function draftSettings(draft, session) {
+  return session.busy && draft.mode === 'steer' ? session : draft
+}
+
+export async function sendDraft(draft, session, send) {
+  const { text, ref, photo, mode } = draft
+  const { model, effort } = draftSettings(draft, session)
   const result = await send({
     text: (ref ? ref.text + '\n\n' : '') + text.trim(),
     model,
     effort,
-    mode: busy ? mode : 'start',
+    mode: session.busy ? mode : 'start',
     photo,
   })
   if (draft.text === text) draft.text = ''

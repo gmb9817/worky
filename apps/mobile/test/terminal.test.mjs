@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as tick } from 'node:timers/promises'
 import { demo } from '../web/demo.js'
+import { Session } from '../server/session.mjs'
 
 test('mobile navigation and terminal bridge', async (t) => {
   const requests = []
@@ -88,6 +89,61 @@ test('mobile navigation and terminal bridge', async (t) => {
   t.after(() => terminal.dispose())
   await import('../web/app.js')
   await tick()
+
+  await t.test('steering follows queued turns without overwriting the next draft selection', async (t) => {
+    const steered = []
+    const session = new Session({
+      id: 'preview0', cwd: 'worky', agent: 'codex',
+      models: ['first', 'second'].map((id) => ({ id, label: id, efforts: ['low', 'medium', 'high'] })),
+      driver: { start() {}, steer(m) { steered.push(m) } },
+    })
+    await session.send({ mode: 'start', text: 'initial', model: 'first', effort: 'medium' })
+    await session.send({ mode: 'queue', text: 'next', model: 'first', effort: 'high' })
+    await session.send({ mode: 'queue', text: 'last', model: 'second', effort: 'high' })
+    deferred.add('sync')
+    deferred.add('send')
+    t.after(() => {
+      deferred.delete('sync')
+      deferred.delete('send')
+      window.workyBack()
+    })
+    const sync = async () => {
+      const data = await demo({ op: 'sync' })
+      assert.equal(requests.at(-1).op, 'sync')
+      requests.at(-1).reply({ ...data, active: session.view(), revision: session.version })
+      await tick()
+    }
+    await tap('open:preview0')
+    await sync()
+    await tap('effort')
+    await tap('level:low')
+    await tap('mode')
+    await tap('now')
+    window.workyVoice(session.id, 'additional instructions')
+    assert.ok(root.innerHTML.includes('생각 · 보통'))
+    for (const model of ['first', 'second']) {
+      session.finish()
+      await tick()
+      window.workyResume()
+      await sync()
+      assert.ok(root.innerHTML.includes('생각 · 높음'), 'display the active effort')
+      assert.ok(root.innerHTML.includes('<span>' + model + '</span>'), 'display the active model')
+      assert.ok(root.innerHTML.includes('additional instructions'))
+    }
+    await tap('send')
+    const request = requests.at(-1)
+    assert.equal(request.mode, 'steer')
+    await session.send(request)
+    assert.equal(steered[0].text, 'additional instructions')
+    assert.equal(steered[0].model, 'second')
+    assert.equal(steered[0].effort, 'high')
+    request.reply(session.view())
+    await tick()
+    await sync()
+    assert.ok(root.innerHTML.includes('작업 후 전송'))
+    assert.ok(root.innerHTML.includes('<span>first</span>'))
+    assert.ok(root.innerHTML.includes('생각 · 낮음'))
+  })
 
   for (const [op, action, result] of [
     ['diff', 'diff:0', { text: '@@ -1 +1 @@\n+wrong project' }],

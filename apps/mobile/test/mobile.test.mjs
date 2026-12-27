@@ -80,7 +80,7 @@ test('one conversation continues after completion; steering, FIFO, stop and canc
 test('a delayed send clears only the submitted draft fields', async () => {
   const draft = { ...msg, mode: 'queue', ref: { text: 'first' }, photo: 'photo1' }
   const response = Promise.withResolvers()
-  const sending = sendDraft(draft, false, (payload) => {
+  const sending = sendDraft(draft, { busy: false }, (payload) => {
     assert.deepEqual(payload, { ...msg, text: 'first\n\n' + msg.text, photo: 'photo1' })
     return response.promise
   })
@@ -89,9 +89,14 @@ test('a delayed send clears only the submitted draft fields', async () => {
   response.resolve()
   await sending
   assert.deepEqual(draft, next)
-  await assert.rejects(sendDraft(draft, true, () => Promise.reject(Error('offline'))), /offline/)
+  const active = { model: 'other', effort: '', busy: true }
+  await assert.rejects(sendDraft(draft, active, () => Promise.reject(Error('offline'))), /offline/)
   assert.deepEqual(draft, next)
-  await sendDraft(draft, true, async () => {})
+  await sendDraft(draft, active, async (payload) => {
+    assert.deepEqual(payload, {
+      mode: 'steer', model: 'other', effort: '', text: 'second\n\nnext', photo: 'photo2',
+    })
+  })
   assert.deepEqual(draft, { ...msg, text: '', mode: 'queue', ref: null, photo: '' })
 })
 test('approvals must refer to a live request and an offered decision', () => {
@@ -169,7 +174,7 @@ test('ACP model selection waits for the queued turn and stays immediate when idl
     const draft = { model: 'm1', effort: 'high', text: 'next', mode: 'queue' }
     await chooseModel(draft, s.view(), s.models[1], choose)
     assert.equal(draft.effort, '')
-    await sendDraft(draft, s.busy, (payload) => s.send(payload))
+    await sendDraft(draft, s.view(), (payload) => s.send(payload))
     assert.equal(s.queue[0].model, 'm2')
     assert.equal(s.model, 'm1')
     assert.deepEqual(calls, [])

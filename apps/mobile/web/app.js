@@ -1,7 +1,7 @@
 import { agent, action, button as btn, esc, icon, logo, names } from './icons.js'
 import { api, connected, pair, clear, enterDemo, preview, native, address, route } from './api.js'
 import { decodeLink } from './pairing.js'
-import { chooseModel, sendDraft } from './draft.js'
+import { chooseModel, draftSettings, sendDraft } from './draft.js'
 import * as terminal from './terminal.js'
 const root = document.querySelector('#wg2-screen')
 const wide = matchMedia('(min-width:800px)')
@@ -103,10 +103,15 @@ const counts = () => ({
 const project = (s) => esc(tree(s.cwd).project)
 const branch = (s) => esc(tree(s.cwd).branch)
 const meta = (s) => (project(s) === 'Worky' ? logo : '') + project(s) + ' · ' + icon('branch', 14) + branch(s)
-const model = () => f?.models.find((m) => m.id === draft().model)
+function model() {
+  if (!f) return
+  const selected = draftSettings(draft(), f).model
+  return f.models.find((m) => m.id === selected)
+}
 function choice(s) {
   if (!s) return
   const d = draft()
+  if (!s.busy || !s.steer) d.mode = 'queue'
   if (!s.models.some((m) => m.id === d.model && (!d.effort || m.efforts.includes(d.effort)))) {
     d.model = s.model
     d.effort = s.effort || ''
@@ -505,6 +510,7 @@ function composer() {
     )
   const d = draft(),
     m = model()
+  const { effort } = draftSettings(d, f)
   const queue = f.busy && d.mode === 'queue'
   return (
     '<div class="dock">' +
@@ -571,7 +577,7 @@ function composer() {
     btn(
       'effort',
       m?.efforts.length
-        ? '생각 · ' + esc(labels[d.effort] || d.effort || '기본') + icon('down', 13)
+        ? '생각 · ' + esc(labels[effort] || effort || '기본') + icon('down', 13)
         : '모델 기본값',
       'compact level',
       '생각 수준 선택',
@@ -1142,7 +1148,7 @@ async function send() {
   sending = true
   update()
   try {
-    const result = await sendDraft(d, f.busy, (payload) => api('send', { id, ...payload }))
+    const result = await sendDraft(d, f, (payload) => api('send', { id, ...payload }))
     if (id === previous) f = result
     await sync(true)
   } finally {
@@ -1323,9 +1329,7 @@ async function perform(key) {
       steps = !steps
       break
     case 'now':
-      d.mode = 'steer'
-      d.model = f.model
-      d.effort = f.effort
+      if (f.busy && f.steer) d.mode = 'steer'
       break
     case 'next':
       d.mode = 'queue'
