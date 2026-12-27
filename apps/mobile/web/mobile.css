@@ -232,6 +232,21 @@ html #wg2-device {
   width: 152px;
   margin: 0 0 27px;
 }
+#wg2-screen .join .primary {
+  gap: 9px;
+  min-height: 50px;
+}
+#wg2-screen .join .link-option {
+  background: var(--mobile-raised);
+  border-radius: 14px;
+  min-height: 48px;
+}
+#wg2-screen .join .join-note {
+  margin: 22px 0 0;
+  border-top: 1px solid var(--mobile-line);
+  padding-top: 16px;
+  font-size: 13px;
+}
 #wg2-screen .join h1 {
   font-size: 22px;
   margin: 0;

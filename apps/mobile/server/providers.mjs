@@ -394,8 +394,11 @@ export class Claude {
   async init(ctx) {
     this.ctx = ctx
     const { query } = await import('@anthropic-ai/claude-agent-sdk')
-    this.query = query
-    const probe = query({ prompt: (async function* () {})(), options: { cwd: ctx.cwd } })
+    const cli = process.env.WORKY_CLAUDE || find(win ? 'claude.exe' : 'claude')
+    this.query = cli
+      ? ({ prompt, options }) => query({ prompt, options: { ...options, pathToClaudeCodeExecutable: cli } })
+      : query
+    const probe = this.query({ prompt: (async function* () {})(), options: { cwd: ctx.cwd } })
     try {
       return claudeModels(await probe.supportedModels())
     } finally {

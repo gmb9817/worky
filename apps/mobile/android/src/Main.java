@@ -86,6 +86,8 @@ public final class Main extends Activity {
     private void js(String script){runOnUiThread(()->{if(!isDestroyed())browser.evaluateJavascript(script,null);});}
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(code==5&&result==RESULT_OK&&data!=null)
+            js("window.workyScan("+JSONObject.quote(data.getStringExtra("link"))+")");
         if(code==1&&photo!=null){
             Uri uri=result==RESULT_OK&&data!=null?data.getData():null;
             photo.onReceiveValue(uri!=null&&"content".equals(uri.getScheme())?new Uri[]{uri}:null);photo=null;
@@ -97,9 +99,22 @@ public final class Main extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){
         super.onRequestPermissionsResult(code,permissions,results);
+        if(code==4){
+            if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startActivityForResult(new Intent(this,Scan.class),5);
+            else Toast.makeText(this,"카메라 권한 없이 연결 링크를 붙여넣을 수 있어요.",Toast.LENGTH_LONG).show();
+        }
         if(code==3)js("window.workyPermission("+(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)+")");
     }
     final class Device {
+        @JavascriptInterface public String model(){return Build.MODEL;}
+        @JavascriptInterface public String route(){return Routes.path();}
+        @JavascriptInterface public void scan(){
+            runOnUiThread(()->{
+                if(checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)
+                    startActivityForResult(new Intent(Main.this,Scan.class),5);
+                else requestPermissions(new String[]{Manifest.permission.CAMERA},4);
+            });
+        }
         @JavascriptInterface public String address(){return Connection.address(Main.this);}
         @JavascriptInterface public String token(){return Connection.token(Main.this);}
         @JavascriptInterface public void save(String url,String key){

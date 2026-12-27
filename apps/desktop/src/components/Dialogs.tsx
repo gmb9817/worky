@@ -23,6 +23,7 @@ import {
 } from "../lib/store.ts";
 import { classes, errorText, load, save, splitCommand } from "../lib/util.ts";
 import { Chevron, UpIcon } from "./Icons.tsx";
+import { MobileDialog } from "./MobileDialog.tsx";
 
 function close(): void {
   const open = dialog.value;
@@ -380,6 +381,8 @@ export function DialogLayer() {
   const d = dialog.value;
   if (!d) return null;
   switch (d.kind) {
+    case "mobile":
+      return <MobileDialog />;
     case "workspace":
       return <WorkspaceDialog project={d.project} />;
     case "project":

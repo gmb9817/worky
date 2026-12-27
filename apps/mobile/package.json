@@ -10,10 +10,15 @@
     "apk": "pwsh -NoProfile -File android/build.ps1"
   },
   "dependencies": {
-    "@xterm/xterm": "6.0.0"
+    "@xterm/xterm": "6.0.0",
+    "qrcode": "1.5.4",
+    "selfsigned": "5.5.0"
   },
   "optionalDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.358",
     "@google/gemini-cli": "0.74.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
   }
 }

@@ -249,6 +249,7 @@ export function Sidebar() {
       { label: "프로젝트 추가", onPick: () => (dialog.value = { kind: "project" }) },
       null,
       { label: "원격 기기 추가", onPick: () => (dialog.value = { kind: "host" }) },
+      { label: "모바일 연결", onPick: () => (dialog.value = { kind: "mobile" }) },
       ...hosts.value
         .filter((h) => !h.config.local)
         .map((h) => ({ label: `${h.config.label} 연결 끊기`, danger: true, onPick: () => removeHost(h.config.id) })),
@@ -311,6 +312,11 @@ export function Sidebar() {
           {n.remote}
         </button>
         <div class="grow" />
+        <button class="icon-button small" aria-label="모바일 연결" title="모바일 연결" onClick={() => (dialog.value = { kind: "mobile" })}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18.5h4"/>
+          </svg>
+        </button>
         <button
           class="icon-button small"
           aria-label="프로젝트 모두 접기 또는 펼치기"

@@ -1,5 +1,6 @@
 import { agent, action, button as btn, esc, icon, logo, names } from './icons.js'
-import { api, connected, pair, clear, enterDemo, preview, native, address } from './api.js'
+import { api, connected, pair, clear, enterDemo, preview, native, address, route } from './api.js'
+import { decodeLink } from './pairing.js'
 import * as terminal from './terminal.js'
 const root = document.querySelector('#wg2-screen')
 const wide = matchMedia('(min-width:800px)')
@@ -112,22 +113,73 @@ function choice(s) {
 function brand() {
   return '<img width="100" alt="Worky" src="logo' + (prefs.theme === 'light' ? '' : '-dark') + '.png">'
 }
+let joinMode = native ? 'scan' : 'manual'
 function join() {
-  return (
-    '<div class="join"><div class="hero">' +
-    brand() +
-    '</div><h1>PC에서 하던 작업을 이어가세요</h1><p>PC에서 Worky 모바일 브리지를 실행하고 표시된 일회용 코드를 입력하세요. 연결한 기기는 PC에서 명령을 실행할 수 있습니다.</p>' +
+  const mode = joinMode
+  const scan =
+    '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20"/></svg>'
+  const prompt =
+    mode === 'scan'
+      ? 'PC에서 Worky 사이드바 하단의 휴대폰 아이콘을 누르고 모바일 연결을 켜세요. 기기 추가를 누르면 QR 코드가 나타납니다.'
+      : mode === 'link'
+        ? 'PC에서 복사한 연결 링크를 붙여넣으세요. 링크는 5분 동안 한 번만 쓸 수 있어요.'
+        : 'USB 또는 별도로 설정한 HTTPS 연결에 사용합니다. PC의 모바일 브리지에서 일회용 코드를 발급하세요.'
+  const direct =
     (native
       ? '<label>PC 주소<input type="url" id="address" value="' +
         esc(address()) +
         '" autocapitalize="none" spellcheck="false"></label>'
       : '') +
-    '<label>연결 코드<input type="password" autocomplete="off" id="pair" placeholder="PC에 표시된 20자리 코드"></label>' +
-    btn('pair', loading ? '연결 중…' : 'PC 연결', 'primary', '', loading) +
-    btn('demo', '예시 대화 둘러보기', 'teal full') +
+    '<label>연결 코드<input type="password" autocomplete="off" id="pair" placeholder="PC에 표시된 일회용 코드"></label>'
+  return (
+    '<div class="join"><div class="hero">' +
+    brand() +
+    '</div><h1>' +
+    (mode === 'scan'
+      ? 'PC에서 하던 작업을 이어가세요'
+      : mode === 'link'
+        ? '연결 링크 붙여넣기'
+        : '직접 연결') +
+    '</h1><p>' +
+    prompt +
+    '</p>' +
+    (mode === 'scan'
+      ? btn('scan', loading ? 'PC에 연결 중…' : scan + 'QR 코드 스캔', 'primary', '', loading) +
+        btn('join:link', '연결 링크 붙여넣기', 'full link-option', '', loading) +
+        btn('join:manual', '직접 연결 · 고급 설정', 'full sub', '', loading)
+      : (mode === 'link'
+          ? '<label>연결 링크<input id="link" type="password" placeholder="worky://pair…" autocomplete="off"></label>'
+          : direct) +
+        btn('pair', loading ? '연결 중…' : 'PC 연결', 'primary', '', loading) +
+        (native ? btn('join:scan', '돌아가기', 'full', '', loading) : '')) +
+    '<p class="join-note">연결한 기기는 PC에서 명령을 실행할 수 있어요. 본인 PC에서 발급한 코드와 링크만 사용하세요.</p>' +
+    btn('demo', '예시 대화 둘러보기', 'teal full', '', loading) +
     '</div>'
   )
 }
+
+async function register(link) {
+  if (loading || connected()) return
+  const info =
+    link != null
+      ? decodeLink(link)
+      : {
+          address: root.querySelector('#address')?.value.trim(),
+          code: root.querySelector('#pair').value.trim(),
+        }
+  if (!info.code) throw Error('PC에 표시된 연결 코드를 입력하세요.')
+  loading = true
+  render()
+  try {
+    await pair(info.code, info.address)
+    joinMode = native ? 'scan' : 'manual'
+    await sync(true)
+  } finally {
+    loading = false
+    render()
+  }
+}
+window.workyScan = (link) => register(link).catch(error)
 function header(title, sub = '', right = '', back = 'back') {
   return (
     '<header>' +
@@ -277,7 +329,7 @@ function home() {
     return (
       bar +
       '<div class="pane"><div class="section">연결된 기기</div>' +
-      opt('device', esc(state.host), preview() ? '예시 모드' : offline ? '연결 끊김' : '연결됨') +
+      opt('device', esc(state.host), preview() ? '예시 모드' : offline ? '연결 끊김' : route() || '연결됨') +
       '<div class="section">대화</div>' +
       opt('agent', '기본 에이전트', names[agents.indexOf(prefs.agent)]) +
       opt('group', '프로젝트별로 묶기', prefs.group ? '켬' : '끔') +
@@ -298,7 +350,7 @@ function home() {
           ),
         )
         .join('') +
-      '<div class="section">Worky Mobile · 0.1</div></div>' +
+      '<div class="section">Worky Mobile · 0.2</div></div>' +
       tabbar()
     )
   }
@@ -921,11 +973,23 @@ async function sync(force = false, trees = false) {
   const req = ++epoch
   polling = true
   try {
-    const data = await api('sync', { id, revision: force || offline ? -1 : state.revision, refresh: trees })
+    const data = await api('sync', {
+      id,
+      instance: state.instance,
+      revision: force || offline ? -1 : state.revision,
+      refresh: trees,
+    })
     if (req !== epoch || !connected()) return
     const recovered = offline
     offline = false
-    if (!force && !recovered && (data.same || state.revision === data.revision)) return
+    if (
+      !force &&
+      !recovered &&
+      (data.same || (state.instance === data.instance && state.revision === data.revision))
+    ) {
+      if (section === 'settings' && !modal) render()
+      return
+    }
     const done = f?.busy && !data.active?.busy
     state = data
     f = data.active || null
@@ -985,6 +1049,11 @@ function leave() {
   modal = ''
 }
 function back() {
+  if (!connected() && native && joinMode !== 'scan') {
+    joinMode = 'scan'
+    render()
+    return true
+  }
   if (modal) modal = ''
   else if (search && page === 'list') {
     query = ''
@@ -1081,18 +1150,13 @@ async function perform(key) {
       clear()
       location.reload()
       return
-    case 'pair': {
-      const code = root.querySelector('#pair').value.trim()
-      if (!code) throw Error('PC에 표시된 연결 코드를 입력하세요.')
-      loading = true
-      try {
-        await pair(code, root.querySelector('#address')?.value.trim())
-        await sync(true)
-      } finally {
-        loading = false
-      }
+    case 'scan':
+      return native.scan()
+    case 'join':
+      joinMode = arg
       break
-    }
+    case 'pair':
+      return register(root.querySelector('#link')?.value)
     case 'refresh':
       await sync(true, true)
       if (page === 'review') await refreshChanges()

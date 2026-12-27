@@ -112,6 +112,7 @@ export const now = signal(Date.now());
 export const notice = signal<string | null>(null);
 
 export type Dialog =
+  | { kind: "mobile" }
   | { kind: "workspace"; project?: string }
   | { kind: "project" }
   | { kind: "host" }

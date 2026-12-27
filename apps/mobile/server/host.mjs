@@ -1,5 +1,7 @@
 import http from 'node:http'
-import { randomBytes, createHash } from 'node:crypto'
+import https from 'node:https'
+import { devices as registry } from './devices.mjs'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir, hostname } from 'node:os'
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -17,7 +19,7 @@ const mime = {
   mjs: 'text/javascript',
   png: 'image/png',
 }
-export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile')) {
+export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'), options = {}) {
   roots = roots.map((p) => realpathSync(p))
   let trees = await worktrees(roots)
   if (!trees.length) throw Error('Git 작업 폴더를 확인하세요.')
@@ -25,6 +27,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
   const cache = path.join(dir, createHash('sha256').update(JSON.stringify(roots)).digest('hex') + '.json')
   const history = existsSync(cache) ? JSON.parse(readFileSync(cache, 'utf8')) : []
   const sessions = new Map()
+  const instance = randomUUID()
   let revision = 0,
     timer
   function persist() {
@@ -64,8 +67,11 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
           trees = await worktrees(roots)
           revision++
         }
-        if (b.revision === revision) return { same: true }
+        const routes = options.routes?.()
+        if (b.revision === revision && b.instance === instance) return { same: true, routes }
         return {
+          instance,
+          routes,
           host: hostname(),
           trees,
           pty: term.enabled,
@@ -124,14 +130,8 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
     return s.view()
   }
 
-  // Each code is single-use, expires quickly, and is replaced with a random device token.
-  const devices = new Set()
-  let offer
-  function issue() {
-    offer = { code: randomBytes(10).toString('hex'), expires: Date.now() + 300000 }
-    return offer.code
-  }
-  const server = http.createServer(async (req, res) => {
+  const devices = options.devices || registry()
+  const handle = async (req, res) => {
     const json = (value, status = 200) => {
       res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' })
       res.end(JSON.stringify(value))
@@ -143,6 +143,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
       "default-src 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'",
     )
     try {
+      if (options.tls && req.method !== 'POST') return json({}, 404)
       if (req.method === 'GET') {
         const name = req.url === '/' ? 'index.html' : req.url.slice(1)
         const type = mime[name.split('.').pop()]
@@ -155,8 +156,8 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
       if (req.url !== '/api' || req.method !== 'POST' || req.headers['content-type'] !== 'application/json')
         return json({}, 400)
       const token = req.headers.authorization?.replace(/^Bearer /, '')
-      const pair = offer && token === offer.code && Date.now() < offer.expires
-      if (!pair && !devices.has(token))
+      const pair = devices.valid(token)
+      if (!pair && !devices.identify(token))
         return json({ error: '인증이 만료됐어요. PC에서 새 연결 코드를 발급하세요.' }, 401)
       const chunks = []
       let size = 0
@@ -167,35 +168,41 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'))
       }
       const b = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       if (pair) {
-        if (b.op !== 'pair' || offer?.code !== token) return json({}, 403)
-        offer = null
-        const key = randomBytes(32).toString('hex')
-        devices.add(key)
+        if (b.op !== 'pair' || !devices.valid(token)) return json({}, 403)
+        const key = devices.register(token, b.model)
         return json({ key, host: hostname() })
       }
-      if (!devices.has(token)) return json({}, 401)
+      const device = devices.identify(token)
+      if (!device) return json({}, 401)
       if (b.op === 'forget') {
-        devices.delete(token)
+        devices.revoke(device)
         return json({})
       }
-      json(await route(b))
+      const result = await route(b)
+      if (!devices.identify(token)) return json({}, 401)
+      json(result)
     } catch (err) {
       json({ error: err.message }, 400)
     }
-  })
+  }
+  const server = options.tls ? https.createServer(options.tls, handle) : http.createServer(handle)
   const revoke = () => {
-    offer = null
-    devices.clear()
+    devices.revoke()
     for (const id of term.views.keys()) term.close(id)
   }
   server.on('close', () => {
-    revoke()
+    devices.cancel()
+    for (const id of term.views.keys()) term.close(id)
     for (const s of sessions.values()) s.driver?.close()
     if (timer) persist()
   })
-  return { server, issue, revoke }
+  return { server, issue: devices.issue, revoke }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  !process.env.WORKY_DESKTOP_CHILD &&
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
   const { server, issue, revoke } = await bridge(
     process.argv.length > 2 ? process.argv.slice(2) : [process.cwd()],
   )

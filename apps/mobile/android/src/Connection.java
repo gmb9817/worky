@@ -24,7 +24,7 @@ final class Connection {
         return gen.generateKey();
     }
     static void save(Context c,String url,String key) throws Exception {
-        endpoint(url);
+        if(url.startsWith("worky:"))Routes.load(url);else endpoint(url);
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE,secret());
         cipher.updateAAD(url.getBytes(StandardCharsets.UTF_8));
@@ -49,17 +49,20 @@ final class Connection {
         return u.resolve("/api").toURL();
     }
     static String post(String url,String key,String body)throws Exception{
-        HttpURLConnection conn=(HttpURLConnection)endpoint(url).openConnection();
+        byte[] data=body.getBytes(StandardCharsets.UTF_8);
+        boolean paired=url.startsWith("worky:");
+        HttpURLConnection conn=paired?Routes.load(url).connect(key,data.length):(HttpURLConnection)endpoint(url).openConnection();
         try{
+            if(!paired){
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(60000);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Authorization","Bearer "+key);
             conn.setRequestProperty("Content-Type","application/json");
-            byte[] data=body.getBytes(StandardCharsets.UTF_8);
             conn.setDoOutput(true);
             conn.setFixedLengthStreamingMode(data.length);
+            }
             try(OutputStream out=conn.getOutputStream()){out.write(data);}
             int code=conn.getResponseCode();
             if(code>=300&&code<400)throw new IOException("redirect");

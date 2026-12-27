@@ -2,6 +2,7 @@
 // and opens links in the browser. Logic belongs in the daemon or the UI.
 
 use tauri::Manager;
+mod mobile;
 
 /// Reads the token the daemon on this machine wrote on its first run. The
 /// UI cannot read files itself, and it needs the token to connect.
@@ -17,7 +18,15 @@ fn local_token(app: tauri::AppHandle) -> Result<String, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![local_token])
+        .manage(mobile::Mobile::default())
+        .setup(|app| {
+            mobile::restore(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            local_token,
+            mobile::mobile_command
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
