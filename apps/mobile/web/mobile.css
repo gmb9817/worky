@@ -100,6 +100,7 @@ html #wg2-device {
 }
 #wg2-screen .dock {
   padding: 9px max(12px, calc((100% - 860px) / 2)) max(env(safe-area-inset-bottom), 9px);
+  overflow-y: auto;
 }
 #wg2-screen .tools .compact {
   gap: 4px;
@@ -397,6 +398,9 @@ html #wg2-device {
   }
   #wg2-screen .dock {
     padding-block: 4px;
+  }
+  #wg2-screen .field textarea {
+    max-height: clamp(43px, 100dvh - 245px, 115px);
   }
   #wg2-screen .tools button {
     min-height: 41px;

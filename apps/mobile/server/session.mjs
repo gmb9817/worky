@@ -59,6 +59,7 @@ export class Session {
             steps: this.steps.slice(-100),
             models,
             pending,
+            runId: this.runId,
             queue: this.queue.map(({ id, text, effort }) => ({ id, text, effort })),
             steer: !!this.driver?.steer,
           }
@@ -113,10 +114,17 @@ export class Session {
     )
       throw Error('사진 형식이나 용량을 확인하세요.')
   }
+  checkRun(runId) {
+    // Older clients do not send an ID. A new client targets the turn it saw,
+    // even if the next turn uses exactly the same model and effort.
+    if (runId !== undefined && runId !== this.runId)
+      throw Error('실행 중인 작업이 바뀌었어요. 현재 작업을 확인한 뒤 다시 시도하세요.')
+  }
   async send(input) {
     if (!this.driver) throw Error('연결을 먼저 복구하세요.')
     if (this.choosing) throw Error('모델 변경이 끝난 뒤 전송하세요.')
     const { model, effort, text, photo, mode } = input
+    if (mode === 'steer') this.checkRun(input.runId)
     const m = { model, effort, text, photo, id: randomUUID() }
     this.validate(m)
     if (this.busy) {
@@ -144,17 +152,22 @@ export class Session {
   async start(m, queued) {
     const driver = this.driver
     this.busy = true
+    this.runId = m.id
     this.starting = m.id
     this.stopping = false
-    this.message(m)
+    const entry = this.message(m)
     try {
       // ACP only advertises the current model's thought levels. Reserve this
       // turn before switching models so no other send can pass it in the queue.
       if (driver.selectModel) await driver.selectModel(m.model)
       if (this.starting !== m.id || driver !== this.driver) return
+      // For a previously inactive ACP model there was no level to pick at
+      // queue time. The model switch has now published the actual selection.
+      if (driver.selectModel && !m.effort) m.effort = this.effort || ''
       if (queued || driver.selectModel) this.validate(m)
       this.model = m.model
       this.effort = m.effort
+      entry.effort = m.effort
       this.touch()
       await driver.start(m)
     } catch (err) {
@@ -168,17 +181,21 @@ export class Session {
   message(m) {
     const text = (m.photo ? '[사진] ' : '') + m.text
     if (!this.messages.length) this.name = m.text.split('\n')[0].slice(0, 40)
-    this.messages.push({ mine: true, text, effort: m.effort, model: m.model })
+    const entry = { mine: true, text, effort: m.effort, model: m.model }
+    this.messages.push(entry)
     this.touch()
+    return entry
   }
   delta(text, id) {
-    const last = this.messages.at(-1)
-    if (!last || last.mine || last.id !== id) this.messages.push({ id, text })
-    else last.text += text
+    // A steering message can arrive between chunks of one Codex item.
+    // ACP chunks have no item ID and only continue the adjacent reply.
+    const item = id ? this.messages.findLast((m) => m.id === id) : this.messages.at(-1)
+    if (!item || item.mine || item.id !== id) this.messages.push({ id, text })
+    else item.text += text
     this.touch()
   }
   reply(text, id) {
-    const old = id && this.messages.find((m) => m.id === id)
+    const old = id && this.messages.findLast((m) => m.id === id)
     if (old) old.text = text
     else this.messages.push({ text, id })
     this.touch()
@@ -210,29 +227,37 @@ export class Session {
     const r = this.pending.find((r) => r.key === key)
     if (!r) throw Error('이미 처리된 요청입니다.')
     if (r.questions) {
-      if (!r.questions.every((q) => typeof value?.[q.id]?.answers?.[0] === 'string'))
-        throw Error('모든 질문에 답하세요.')
+      for (const q of r.questions) {
+        const answers = value?.[q.id]?.answers
+        if (!Array.isArray(answers) || !answers.length || !answers.every((a) => typeof a === 'string' && a.trim()))
+          throw Error('모든 질문에 답하세요.')
+      }
     } else if (!r.choices.includes(value)) throw Error('권한 범위가 일치하지 않습니다.')
     this.listeners.get(key)(value)
     this.drop(key)
   }
   cancel(id) {
-    this.queue = this.queue.filter((x) => x.id !== id)
+    const index = this.queue.findIndex((x) => x.id === id)
+    if (index < 0) throw Error('이미 시작되었거나 취소된 예약입니다.')
+    this.queue.splice(index, 1)
     this.touch()
   }
-  async stop() {
-    if (!this.busy || this.starting || !this.driver) throw Error('중지할 작업이 없습니다.')
+  async stop(runId) {
+    this.checkRun(runId)
+    if (!this.busy || this.starting || this.stopping || !this.driver) throw Error('중지할 작업이 없습니다.')
+    const active = this.runId
     this.stopping = true
     try {
       await this.driver.stop()
     } catch (err) {
-      this.stopping = false
+      if (this.runId === active) this.stopping = false
       throw err
     }
   }
   finish(error) {
     if (!this.busy) return
     this.busy = false
+    this.runId = undefined
     this.starting = false
     this.pending = []
     this.listeners.clear()

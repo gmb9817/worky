@@ -26,6 +26,7 @@ export async function sendDraft(draft, session, send) {
     model,
     effort,
     mode: session.busy ? mode : 'start',
+    ...(session.busy && mode === 'steer' && session.runId ? { runId: session.runId } : {}),
     photo,
   })
   if (draft.text === text) draft.text = ''

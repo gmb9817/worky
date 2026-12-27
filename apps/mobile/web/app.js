@@ -57,6 +57,7 @@ let steps = false,
   offline = false,
   loading = false,
   ime = false,
+  pendingRender = false,
   sending = false,
   liveTerminal = false,
   navigation = 0,
@@ -115,6 +116,8 @@ function choice(s) {
   if (!s.models.some((m) => m.id === d.model && (!d.effort || m.efforts.includes(d.effort)))) {
     d.model = s.model
     d.effort = s.effort || ''
+  } else if (d.model === s.model && !d.effort && s.effort) {
+    d.effort = s.effort
   }
 }
 function brand() {
@@ -494,6 +497,18 @@ function approval(r) {
     '</div>'
   )
 }
+function queuedRequests() {
+  return f.queue
+    .map(
+      (q) =>
+        '<div class="row notice"><span class="flex ellipsis">예약 · ' +
+        esc(q.text) +
+        '</span>' +
+        btn('cancel:' + q.id, '취소', 'teal') +
+        '</div>',
+    )
+    .join('')
+}
 function composer() {
   if (!f.ready)
     return (
@@ -514,16 +529,6 @@ function composer() {
   const queue = f.busy && d.mode === 'queue'
   return (
     '<div class="dock">' +
-    f.queue
-      .map(
-        (q) =>
-          '<div class="row notice"><span class="flex ellipsis">예약 · ' +
-          esc(q.text) +
-          '</span>' +
-          btn('cancel:' + q.id, '취소', 'teal') +
-          '</div>',
-      )
-      .join('') +
     (f.busy
       ? '<div class="row">' +
         btn(
@@ -534,7 +539,7 @@ function composer() {
           !f.steer,
         ) +
         '<span class="flex"></span>' +
-        btn('stop', icon('stop', 15) + '중지', 'del', '', offline) +
+        btn(f.runId ? 'stop:' + f.runId : 'stop', icon('stop', 15) + '중지', 'del', '', offline) +
         '</div>'
       : '') +
     '<div class="field">' +
@@ -662,6 +667,7 @@ function chat() {
       : '') +
     (f.busy && !f.pending.length ? '<div class="busy sub">작업 중…</div>' : '') +
     changes(false) +
+    queuedRequests() +
     f.pending.map(approval).join('') +
     '</div>' +
     composer()
@@ -913,9 +919,17 @@ function resetConnection() {
   drafts.clear()
   state = { list: [], trees: [], revision: -1 }
 }
+// A poll may finish after composition has started. The next poll can return
+// "same", so the committed revision must still reach the screen after the IME.
+function renderUpdate(end = false) {
+  if (ime) pendingRender = true
+  else render('', end)
+}
 function render(focus = '', end = false) {
   if (!connected() && (id || state.instance || liveTerminal)) resetConnection()
   if (liveTerminal && page === 'pty') return
+  // Replacing the input can remove it without a compositionend event.
+  ime = pendingRender = false
   const pane = root.querySelector('.thread,.main .pane')
   const offset = pane?.scrollTop || 0
   const bottom = pane && pane.scrollHeight - pane.clientHeight - offset < 32
@@ -1027,7 +1041,7 @@ async function sync(force = false, trees = false) {
       !recovered &&
       (data.same || (state.instance === data.instance && state.revision === data.revision))
     ) {
-      if (section === 'settings' && !modal) render()
+      if (section === 'settings' && !modal) renderUpdate()
       if (native?.platform === 'ios') report()
       return
     }
@@ -1050,14 +1064,17 @@ async function sync(force = false, trees = false) {
       setting()
     }
     report()
-    if (done || (force && page === 'thread')) await refreshChanges().catch(error)
-    if (req === epoch && !ime && !modal) render()
+    // Publish the new turn before waiting on potentially slow Git operations.
+    renderUpdate()
+    if (done || (force && page === 'thread')) {
+      if ((await refreshChanges().catch(error)) && req === epoch && !modal) renderUpdate()
+    }
   } catch (e) {
     if (req !== epoch || (requestedId !== id && connected())) return
     if (!offline || force) error(e)
     offline = true
     if (!connected()) resetConnection()
-    if (!ime) render()
+    renderUpdate()
   } finally {
     if (req === epoch) polling = false
   }
@@ -1073,11 +1090,14 @@ async function open(key) {
   changesRequest++
   render()
   await sync(true)
-  if (id === key && f && page === 'thread') render('', true)
+  if (id === key && f && page === 'thread') renderUpdate(true)
 }
 async function change(op, extra = {}) {
   const before = id
-  const result = await api(op, { id, ...extra })
+  const result = await api(op, { id, ...extra }).catch((e) => {
+    if ((op === 'stop' || op === 'cancel') && before === id) void sync(true)
+    throw e
+  })
   if (before === id) {
     f = result
     choice(f)
@@ -1145,15 +1165,19 @@ async function send() {
     return
   }
   const previous = id
+  const steering = d.mode === 'steer'
   sending = true
   update()
   try {
     const result = await sendDraft(d, f, (payload) => api('send', { id, ...payload }))
     if (id === previous) f = result
     await sync(true)
+  } catch (e) {
+    if (steering && id === previous) void sync(true)
+    throw e
   } finally {
     sending = false
-    render('', true)
+    renderUpdate(true)
   }
 }
 
@@ -1310,13 +1334,16 @@ async function perform(key) {
       break
     case 'menu':
     case 'switch':
-    case 'model':
     case 'attach':
-    case 'effort':
     case 'mode':
     case 'agent':
     case 'device':
     case 'slash':
+      modal = op
+      break
+    case 'model':
+    case 'effort':
+      if (f.busy && d.mode === 'steer') throw Error('모델과 생각 수준은 작업 후 전송에서 선택하세요.')
       modal = op
       break
     case 'level':
@@ -1337,7 +1364,7 @@ async function perform(key) {
     case 'send':
       return send()
     case 'stop':
-      await change('stop')
+      await change('stop', { runId: arg })
       return
     case 'cancel':
       await change('cancel', { key: arg })
@@ -1495,6 +1522,9 @@ root.addEventListener('compositionstart', () => {
 root.addEventListener('compositionend', () => {
   ime = false
   update()
+  if (pendingRender) setTimeout(() => {
+    if (pendingRender && !ime) render()
+  }, 0)
 })
 root.addEventListener('change', (e) => {
   if (e.target.id === 'agent') agentIndex = +e.target.value

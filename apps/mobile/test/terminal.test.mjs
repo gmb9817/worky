@@ -10,17 +10,17 @@ test('mobile navigation and terminal bridge', async (t) => {
   const parsed = []
   const events = []
   const deferred = new Set(['terminal'])
-  let click
+  const handlers = {}
   const root = {
     addEventListener(type, fn) {
-      if (type === 'click') click = fn
+      handlers[type] = fn
     },
     querySelector: (selector) => selector === '.source' ? {} : null,
     querySelectorAll: () => [],
   }
   const tap = async (action) => {
     assert.ok(root.innerHTML.includes('data-do="' + action + '"'), action)
-    click({ target: { closest: () => ({ dataset: { do: action } }) } })
+    handlers.click({ target: { closest: () => ({ dataset: { do: action } }) } })
     await tick()
   }
   const phone = {
@@ -90,6 +90,25 @@ test('mobile navigation and terminal bridge', async (t) => {
   await import('../web/app.js')
   await tick()
 
+  await t.test('an update arriving during IME composition is visible even without another poll', async (t) => {
+    await tap('open:preview0')
+    deferred.add('sync')
+    t.after(() => {
+      deferred.delete('sync')
+      window.workyBack()
+    })
+    window.workyResume()
+    handlers.compositionstart()
+    const data = await demo({ op: 'sync', id: 'preview0' })
+    data.active.messages.push({ text: '조합 중에 도착한 답변' })
+    requests.at(-1).reply(data)
+    await tick()
+    assert.doesNotMatch(root.innerHTML, /조합 중에 도착한 답변/)
+    handlers.compositionend()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.match(root.innerHTML, /조합 중에 도착한 답변/)
+  })
+
   await t.test('steering follows queued turns without overwriting the next draft selection', async (t) => {
     const steered = []
     const session = new Session({
@@ -133,6 +152,7 @@ test('mobile navigation and terminal bridge', async (t) => {
     await tap('send')
     const request = requests.at(-1)
     assert.equal(request.mode, 'steer')
+    assert.equal(request.runId, session.view().runId)
     await session.send(request)
     assert.equal(steered[0].text, 'additional instructions')
     assert.equal(steered[0].model, 'second')

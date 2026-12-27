@@ -77,6 +77,37 @@ test('one conversation continues after completion; steering, FIFO, stop and canc
     ['한글 입력', '바로 적용', '다음', '이어서'],
   )
 })
+test('late steering and stop requests cannot affect the next turn with identical settings', async () => {
+  const s = new Session({})
+  await s.connect(Fake)
+  await s.send(msg)
+  const first = s.view()
+  const draft = { ...msg, mode: 'steer', text: 'for the first turn' }
+  await s.send({ ...msg, mode: 'queue', text: 'second' })
+  const queued = s.queue[0].id
+  s.finish()
+  await wait(0)
+  assert.notEqual(first.runId, s.view().runId)
+  assert.throws(() => s.cancel(queued), /이미 시작/)
+  await assert.rejects(sendDraft(draft, first, (payload) => s.send(payload)), /작업이 바뀌었어요/)
+  await assert.rejects(s.stop(first.runId), /작업이 바뀌었어요/)
+  assert.equal(s.busy, true)
+  assert.equal(draft.text, 'for the first turn')
+  assert.deepEqual(s.driver.log.map((m) => m.text), [msg.text, 'second'])
+  await s.stop(s.view().runId)
+  assert.equal(s.busy, false)
+})
+test('interleaved steering and Codex chunks produce a single complete answer', async () => {
+  const s = new Session({})
+  await s.connect(Fake)
+  await s.send(msg)
+  s.delta('before', 'item')
+  await s.send({ ...msg, mode: 'steer', text: 'steer', runId: s.view().runId })
+  s.delta('after', 'item')
+  assert.deepEqual(s.messages.map((m) => m.text), [msg.text, 'beforeafter', 'steer'])
+  s.reply('final answer', 'item')
+  assert.deepEqual(s.snapshot().messages.map((m) => m.text), [msg.text, 'final answer', 'steer'])
+})
 test('a delayed send clears only the submitted draft fields', async () => {
   const draft = { ...msg, mode: 'queue', ref: { text: 'first' }, photo: 'photo1' }
   const response = Promise.withResolvers()
@@ -107,6 +138,42 @@ test('approvals must refer to a live request and an offered decision', () => {
   s.answer({ key, value: 'accept' })
   assert.equal(result, 'accept')
   assert.throws(() => s.answer({ key, value: 'accept' }))
+})
+test('Codex approvals use the requested item even when a newer file or command has started', () => {
+  const s = new Session({ remote: 'thread' })
+  const driver = new Codex()
+  driver.ctx = s
+  for (const id of ['first', 'second']) {
+    driver.handle({
+      method: 'item/started',
+      params: { threadId: 'thread', item: { type: 'fileChange', id, changes: [{ path: id + '.js' }] } },
+    })
+  }
+  driver.handle({
+    id: 1, method: 'item/fileChange/requestApproval',
+    params: { threadId: 'thread', itemId: 'first', grantRoot: 'project' },
+  })
+  driver.handle({
+    id: 2, method: 'item/commandExecution/requestApproval',
+    params: { threadId: 'thread', itemId: 'unknown-command' },
+  })
+  assert.match(s.pending[0].detail, /first\.js/)
+  assert.match(s.pending[0].detail, /project/)
+  assert.doesNotMatch(s.pending[0].detail, /second\.js/)
+  assert.equal(s.pending[1].label, '명령 실행 요청')
+  assert.equal(s.pending[1].detail, 'unknown-command')
+})
+test('a partial or blank answer leaves the question available for correction', () => {
+  const s = new Session({})
+  const results = []
+  const key = s.request({ questions: [{ id: 'a' }, { id: 'b' }] }, (v) => results.push(v))
+  const value = { a: { answers: ['yes'] }, b: { answers: ['  '] } }
+  assert.throws(() => s.answer({ key, value }), /모든 질문/)
+  assert.equal(s.pending.length, 1)
+  assert.equal(results.length, 0)
+  value.b.answers = ['no']
+  s.answer({ key, value })
+  assert.deepEqual(results, [value])
 })
 test('ACP only offers a thought level for the active model and applies it before prompting', async () => {
   const s = new Session({ remote: 'remote-id' })
@@ -181,6 +248,8 @@ test('ACP model selection waits for the queued turn and stays immediate when idl
     s.finish()
     await wait(0)
     assert.deepEqual(calls, [['session/set_config_option', 'm2'], ['session/prompt', undefined]])
+    assert.equal(s.view().effort, 'high')
+    assert.equal(s.snapshot().messages.at(-1).effort, 'high')
     await chooseModel(draft, s.view(), s.models[0], choose)
     assert.equal(s.model, 'm1')
     assert.equal(draft.effort, 'high')

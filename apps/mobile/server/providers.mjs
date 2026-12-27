@@ -229,8 +229,13 @@ export class Codex {
         ['accept', 'acceptForSession', 'decline', 'cancel'].includes(v),
       )
       if (!choices.includes('decline') && !choices.includes('cancel')) choices.unshift('decline')
+      // Several items can await approval concurrently. Never substitute a
+      // different item's paths, even when the request has no grantRoot.
+      const fileChange = method === 'item/fileChange/requestApproval'
+      const item = c.steps.findLast((step) => step.id === p.itemId)
       const detail = [
-        p.command || '파일 변경 · ' + (p.grantRoot || this.lastFiles || p.itemId),
+        fileChange ? '파일 변경 · ' + (item?.title || p.itemId) : p.command || item?.title || p.itemId,
+        p.grantRoot && '허용 경로 · ' + p.grantRoot,
         p.cwd,
         p.reason,
         p.additionalPermissions && JSON.stringify(p.additionalPermissions),
@@ -238,7 +243,7 @@ export class Codex {
       ]
         .filter(Boolean)
         .join('\n')
-      c.request({ label: p.command ? '명령 실행 요청' : '변경 승인 요청', detail, choices }, (decision) =>
+      c.request({ label: fileChange ? '변경 승인 요청' : '명령 실행 요청', detail, choices }, (decision) =>
         this.rpc.write({ id, result: { decision } }),
       )
       return
@@ -250,8 +255,7 @@ export class Codex {
       const it = p.item
       if (it.type === 'commandExecution') c.step(it.id, it.command, it.status, it.aggregatedOutput)
       if (it.type === 'fileChange') {
-        this.lastFiles = it.changes.map((x) => x.path).join(', ')
-        c.step(it.id, this.lastFiles, it.status)
+        c.step(it.id, it.changes.map((x) => x.path).join(', '), it.status)
       }
       if (it.type === 'agentMessage' && method === 'item/completed') c.reply(it.text, it.id)
     }

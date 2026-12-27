@@ -124,7 +124,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
         await s.send(b)
         break
       case 'stop':
-        await s.stop()
+        await s.stop(b.runId)
         break
       case 'cancel':
         s.cancel(b.key)
