@@ -51,7 +51,7 @@ const esc = (s) =>
     .replaceAll('"', '&quot;')
 const button = (key, body, cls = '', label = '', disabled = false) =>
   '<button type="button" data-do="' +
-  key +
+  esc(key) +
   '" class="' +
   cls +
   '"' +

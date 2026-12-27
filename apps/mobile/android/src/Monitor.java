@@ -38,23 +38,37 @@ public final class Monitor extends Service {
         return START_NOT_STICKY;
     }
     private void poll(){
+        String address,key;
+        synchronized(Connection.class){
+            address=Connection.address(this);
+            key=Connection.token(this);
+        }
+        if(key.isEmpty()){stopSelf();return;}
         try{
-            String result=Connection.post(Connection.address(this),Connection.token(this),"{\"op\":\"status\"}");
+            String result=Connection.post(address,key,"{\"op\":\"status\"}");
             if(!result.startsWith("200:"))throw new IllegalStateException();
-            if(!started||worker.isShutdown())return;
             JSONObject data=new JSONObject(result.substring(4));
             int next=data.getInt("running"),asks=data.getInt("waiting");
-            errors=0;
-            if(asks>waiting)manager.notify(12,make("Worky · 답변 필요","대화에서 요청을 확인하세요.",false));
-            if(asks==0)manager.cancel(12);
-            if(next<active)manager.notify(13,make("Worky · 작업 종료","대화에서 결과를 확인하세요.",false));
-            active=next;waiting=asks;
-            Summary.update(this,next,asks);
-            if(active==0){stopSelf();return;}
-            manager.notify(11,make("Worky",Summary.text(next,asks),true));
+            synchronized(Connection.class){
+                if(worker.isShutdown()||!key.equals(Connection.token(this)))return;
+                update(next,asks);
+            }
         }catch(Exception e){
-            if(++errors>=3){Summary.update(this,-1,0);stopSelf();}
+            synchronized(Connection.class){
+                if(worker.isShutdown()||!key.equals(Connection.token(this)))return;
+                if(++errors>=3){Summary.update(this,-1,0);stopSelf();}
+            }
         }
+    }
+    private void update(int next,int asks){
+        errors=0;
+        if(asks>waiting)manager.notify(12,make("Worky · 답변 필요","대화에서 요청을 확인하세요.",false));
+        if(asks==0)manager.cancel(12);
+        if(next<active)manager.notify(13,make("Worky · 작업 종료","대화에서 결과를 확인하세요.",false));
+        active=next;waiting=asks;
+        Summary.update(this,next,asks);
+        if(active==0){stopSelf();return;}
+        manager.notify(11,make("Worky",Summary.text(next,asks),true));
     }
     @Override public void onDestroy(){started=false;worker.shutdownNow();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}

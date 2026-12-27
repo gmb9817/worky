@@ -69,6 +69,7 @@ export class Rpc {
       } catch {
         return
       }
+      if (this.closed || !msg || typeof msg !== 'object') return
       if (msg.method) {
         onMessage(msg)
         return
@@ -86,6 +87,7 @@ export class Rpc {
   }
   ask(method, params = {}, timeout = 30000) {
     return new Promise((resolve, reject) => {
+      if (this.closed) return reject(Error('프로세스 연결이 종료되었습니다.'))
       const id = ++this.serial
       const timer = timeout
         ? setTimeout(() => {
@@ -103,7 +105,13 @@ export class Rpc {
           reject(e)
         },
       })
-      this.write({ method, id, params })
+      try {
+        this.write({ method, id, params })
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
   end() {
@@ -446,16 +454,24 @@ export class Claude {
         ...(c.remote ? { resume: c.remote } : {}),
         canUseTool: (name, input, { signal }) =>
           new Promise((resolve) => {
+            const cancelled = { behavior: 'deny', message: '취소된 요청' }
+            if (signal.aborted) return resolve(cancelled)
+            const abort = () => {
+              c.drop(key)
+              resolve(cancelled)
+            }
             const key = c.request(
               { label: name, detail: JSON.stringify(input, null, 2), choices: ['decline', 'accept'] },
-              (v) =>
+              (v) => {
+                signal.removeEventListener('abort', abort)
                 resolve(
                   v === 'accept'
                     ? { behavior: 'allow', updatedInput: input }
                     : { behavior: 'deny', message: '사용자 거절' },
-                ),
+                )
+              },
             )
-            signal.addEventListener('abort', () => c.drop(key), { once: true })
+            signal.addEventListener('abort', abort, { once: true })
           }),
       },
     }))

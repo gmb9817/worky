@@ -45,18 +45,15 @@ let state = { list: [], trees: [], revision: -1 },
   search = false
 let dir = '',
   directory = {},
-  fileText = '',
   changed = [],
   patch = '',
   picked = -1,
   diffPath = '',
   rawLines = [],
-  pathName = '',
   terms = [],
   treeIndex = 0,
   agentIndex = agents.indexOf(prefs.agent)
 let steps = false,
-  fold = false,
   offline = false,
   loading = false,
   ime = false,
@@ -406,6 +403,7 @@ function create() {
     '<label>' +
     icon('branch') +
     '워크트리<select id="tree"' + (loading ? ' disabled' : '') + '>' +
+    (!state.trees[treeIndex] ? '<option value="-1" disabled selected>작업 폴더를 다시 선택하세요</option>' : '') +
     options(
       state.trees.map((t) => t.project + ' · ' + t.branch),
       treeIndex,
@@ -798,7 +796,7 @@ function sheet() {
       title = '생각 수준'
       body =
         model()
-          ?.efforts.map((e) => row('level:' + e, (labels[e] || e) + ' · ' + e, 'busy', d.effort === e))
+          ?.efforts.map((e) => row('level:' + encodeURIComponent(e), (labels[e] || e) + ' · ' + e, 'busy', d.effort === e))
           .join('') || '<p>이 모델은 기본 설정을 사용합니다.</p>'
       break
     case 'switch':
@@ -893,7 +891,24 @@ function sheet() {
     '</div></div>'
   )
 }
+function resetConnection() {
+  leave()
+  epoch++
+  changesRequest++
+  polling = offline = ime = search = false
+  id = repo = query = dir = patch = diffPath = ''
+  page = section = 'list'
+  filter = '전체'
+  f = photoDraft = null
+  directory = {}
+  changed = []
+  terms = []
+  rawLines = []
+  drafts.clear()
+  state = { list: [], trees: [], revision: -1 }
+}
 function render(focus = '', end = false) {
+  if (!connected() && (id || state.instance || liveTerminal)) resetConnection()
   if (liveTerminal && page === 'pty') return
   const pane = root.querySelector('.thread,.main .pane')
   const offset = pane?.scrollTop || 0
@@ -1011,6 +1026,11 @@ async function sync(force = false, trees = false) {
       return
     }
     const done = f?.busy && !data.active?.busy
+    if (page === 'new' || modal === 'project' || (modal === 'terminal' && !f)) {
+      const selected = state.trees[treeIndex]?.cwd
+      treeIndex = data.trees.findIndex((tree) => tree.cwd === selected)
+      if (treeIndex < 0) leave()
+    }
     state = data
     f = data.active || null
     choice(f)
@@ -1030,15 +1050,7 @@ async function sync(force = false, trees = false) {
     if (req !== epoch || (requestedId !== id && connected())) return
     if (!offline || force) error(e)
     offline = true
-    if (!connected()) {
-      leave()
-      id = ''
-      f = null
-      page = 'list'
-      modal = ''
-      drafts.clear()
-      offline = false
-    }
+    if (!connected()) resetConnection()
     if (!ime) render()
   } finally {
     if (req === epoch) polling = false
@@ -1302,7 +1314,7 @@ async function perform(key) {
       modal = op
       break
     case 'level':
-      d.effort = arg
+      d.effort = decodeURIComponent(arg)
       break
     case 'choose':
       await chooseModel(d, f, f.models[n], preview() ? null : (model) => change('choose', { model }))
@@ -1521,6 +1533,11 @@ window.workyVoice = (who, text) => {
     d.text += (d.text ? ' ' : '') + text
     if (id === who) render('draft')
   }
+}
+window.workyDisconnected = () => {
+  resetConnection()
+  render()
+  toast('PC에서 등록이 해제됐어요. 다시 연결하세요.')
 }
 window.workyResume = () => {
   if (!preview() && !loading && !sending) sync(true)

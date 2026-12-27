@@ -28,7 +28,9 @@ export function relay({ key, cert, secret }) {
       const bytes = socket.read(64)
       if (!bytes) return
       socket.off('readable', auth)
-      if (!timingSafeEqual(bytes, Buffer.from(secret)) || ready.size >= 12) return socket.destroy()
+      // read(n) can return a short buffer at EOF.
+      if (bytes.length !== 64 || !timingSafeEqual(bytes, Buffer.from(secret)) || ready.size >= 12)
+        return socket.destroy()
       socket.setTimeout(60000)
       ready.add(socket)
       socket.once('close', () => ready.delete(socket))

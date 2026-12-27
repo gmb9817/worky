@@ -122,16 +122,18 @@ public final class Main extends Activity {
         }
         @JavascriptInterface public void forget(){
             stopService(new Intent(Main.this,Monitor.class));
-            Connection.prefs(Main.this).edit().clear().apply();
+            Connection.forget(Main.this);
+            getSystemService(NotificationManager.class).cancel(12);
+            getSystemService(NotificationManager.class).cancel(13);
             Summary.update(Main.this,-1,0);
         }
-        @JavascriptInterface public void post(int id,String url,String key,String body){
+        @JavascriptInterface public void post(String id,String url,String key,String body){
             jobs.execute(()->{
                 String result;
                 try{result=Connection.post(url,key,body);}
                 catch(Exception e){result="0:{}";}
                 int ix=result.indexOf(':');
-                js("window.workyResult("+id+","+result.substring(0,ix)+","+JSONObject.quote(result.substring(ix+1))+")");
+                js("window.workyResult?.("+JSONObject.quote(id)+","+result.substring(0,ix)+","+JSONObject.quote(result.substring(ix+1))+")");
             });
         }
         @JavascriptInterface public void dictate(String id){
@@ -150,7 +152,7 @@ public final class Main extends Activity {
             runOnUiThread(()->{
                 Summary.update(Main.this,running,waiting);
                 Intent i=new Intent(Main.this,Monitor.class);
-                if(!enabled){stopService(i);return;}
+                if(!enabled){stopService(i);getSystemService(NotificationManager.class).cancel(12);return;}
                 if(active&&running>0&&!Monitor.started&&getSystemService(NotificationManager.class).areNotificationsEnabled()){
                     try{startForegroundService(i.putExtra("running",running).putExtra("waiting",waiting));}
                     catch(RuntimeException e){Toast.makeText(Main.this,"백그라운드 알림 설정을 확인하세요.",Toast.LENGTH_SHORT).show();}

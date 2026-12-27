@@ -87,7 +87,8 @@ public final class Scan extends Activity implements SurfaceHolder.Callback {
                         String link=new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(image))).getText();
                         if(link.startsWith("worky://pair#")&&link.length()<=2048){
                             runOnUiThread(()->{
-                                if(resumed){setResult(RESULT_OK,new Intent().putExtra("link",link));finish();}
+                                if(resumed&&source==camera){setResult(RESULT_OK,new Intent().putExtra("link",link));finish();}
+                                else reading.set(false);
                             });
                             return;
                         }

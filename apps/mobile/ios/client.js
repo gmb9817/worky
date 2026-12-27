@@ -3,6 +3,7 @@ import { demo } from '../web/demo.js'
 // WKScriptMessageHandlerWithReply returns one promise per call. Only the
 // one-time code crosses this boundary. Saved credentials stay in Keychain.
 let paired = window.workyPaired === true
+let generation = 0
 let sample = false
 let path = ''
 let currentTheme
@@ -59,22 +60,28 @@ export const connected = () => paired || sample
 export function enterDemo() { sample = true }
 export async function pair(code, server) {
   const result = await invoke('pair', { code: code.trim(), address: server })
+  generation++
   paired = true
   lastReport = ''
   path = result.route
 }
 export async function clear() {
   if (!sample) await invoke('clear')
+  generation++
   paired = sample = false
   path = ''
 }
 export async function api(op, params = {}) {
   if (sample) return demo({ ...params, op })
   if (!paired) throw Error('PC를 먼저 연결하세요.')
+  const connection = generation
   const result = await invoke('request', { body: JSON.stringify({ ...params, op }) })
+  if (connection !== generation) throw Error('이전 연결의 응답입니다.')
   if (result.status === 401) {
+    generation++
     paired = false
     path = ''
+    window.workyDisconnected?.()
     throw Error('PC에서 등록이 해제됐어요. 다시 연결하세요.')
   }
   if (result.route) path = result.route

@@ -59,7 +59,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       revision,
     }
   }
-  async function route(b) {
+  async function route(b, device) {
     const s = sessions.get(b.id)
     switch (b.op) {
       case 'status':
@@ -96,7 +96,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
         return next.view()
       }
       case 'termPoll':
-        return term.poll(b)
+        return term.poll(b, device)
     }
     const cwd = s?.cwd ?? b.cwd
     if (!valid(cwd)) throw Error('등록되지 않은 작업 폴더입니다.')
@@ -108,7 +108,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       case 'diff':
         return diff(cwd, b.path)
       case 'terminal':
-        return term.open(cwd, b.sessionId)
+        return term.open(cwd, b.sessionId, device)
     }
     if (!s) throw Error('대화를 찾을 수 없습니다.')
     switch (b.op) {
@@ -183,20 +183,24 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       const device = devices.identify(token)
       if (!device) return json({}, 401)
       if (b.op === 'forget') {
-        devices.revoke(device)
+        revoke(device)
         return json({})
       }
-      const result = await route(b)
-      if (!devices.identify(token)) return json({}, 401)
+      const result = await route(b, device)
+      if (!devices.identify(token)) {
+        // The PC can revoke the phone while terminal.attach is still in flight.
+        if (b.op === 'terminal' && result.id) term.close(result.id)
+        return json({}, 401)
+      }
       json(result)
     } catch (err) {
       json({ error: err.message }, 400)
     }
   }
   const server = options.tls ? https.createServer(options.tls, handle) : http.createServer(handle)
-  const revoke = () => {
-    devices.revoke()
-    for (const id of term.views.keys()) term.close(id)
+  const revoke = (device) => {
+    devices.revoke(device)
+    term.detachDevice(device)
   }
   server.on('close', () => {
     closed = true

@@ -12,7 +12,7 @@ import { bridge } from '../server/host.mjs'
 import { Terminals } from '../server/worky.mjs'
 import { decodeFrame } from '../../../packages/protocol/src/frames.ts'
 import { browse, changes, diff, worktrees } from '../server/files.mjs'
-import { codexModels, claudeModels, Codex, Gemini } from '../server/providers.mjs'
+import { codexModels, claudeModels, Codex, Claude, Gemini } from '../server/providers.mjs'
 import { chooseModel, sendDraft } from '../web/draft.js'
 
 const sample = { id: 'example', efforts: ['medium', 'high'], default: 'medium', image: true }
@@ -239,6 +239,28 @@ test('queued validation failure is visible and does not leave a stuck queue', as
   await s.send(msg)
   assert.equal(s.driver.log.length, 2)
 })
+test('Claude settles cancelled permissions without blocking the turn or keeping an approval open', async () => {
+  const s = new Session({ models: [sample] })
+  const driver = new Claude()
+  s.driver = driver
+  driver.ctx = s
+  const controller = new AbortController()
+  const answers = []
+  driver.query = async function* ({ options }) {
+    for (let n = 0; n < 2; n++) {
+      const decision = await options.canUseTool('Read', {}, { signal: controller.signal })
+      answers.push(decision.behavior)
+    }
+    yield { type: 'result', is_error: false }
+  }
+  await s.send(msg)
+  assert.equal(s.pending.length, 1)
+  controller.abort()
+  await wait(0)
+  assert.deepEqual(answers, ['deny', 'deny'])
+  assert.equal(s.pending.length, 0)
+  assert.equal(s.busy, false)
+})
 test('a late Codex start response cannot replace the next active turn ID', async () => {
   const s = new Session({ remote: 'thread', models: [sample] })
   const driver = new Codex()
@@ -383,9 +405,13 @@ test(
     const info = async () => (await term.open(cwd)).sessions.find((s) => s.id === view.session.id)
     const owner = (await info()).sizeOwner
     assert.ok(owner)
-    const viewer = await term.open(cwd, view.session.id)
+    const viewer = await term.open(cwd, view.session.id, 'other-phone')
     assert.equal((await info()).sizeOwner, owner)
-    term.close(viewer.id)
+    assert.throws(() => term.poll({ viewId: viewer.id, detach: true }, 'different-phone'))
+    assert.ok(term.views.has(viewer.id))
+    term.detachDevice('other-phone')
+    assert.equal(term.views.has(viewer.id), false)
+    assert.ok(term.views.has(view.id))
     await wait(700)
     term.poll({ viewId: view.id, input: 'echo WORKY_MOBILE_CHECK\r' })
     let output = ''

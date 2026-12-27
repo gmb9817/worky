@@ -23,7 +23,7 @@ final class Connection {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return gen.generateKey();
     }
-    static void save(Context c,String url,String key) throws Exception {
+    static synchronized void save(Context c,String url,String key) throws Exception {
         if(url.startsWith("worky:"))Routes.load(url);else endpoint(url);
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE,secret());
@@ -31,7 +31,10 @@ final class Connection {
         prefs(c).edit().putString("url",url).putString("iv",Base64.encodeToString(cipher.getIV(),2))
             .putString("token",Base64.encodeToString(cipher.doFinal(key.getBytes(StandardCharsets.UTF_8)),2)).apply();
     }
-    static String token(Context c) {
+    static synchronized void forget(Context c){
+        prefs(c).edit().clear().apply();
+    }
+    static synchronized String token(Context c) {
         SharedPreferences p=prefs(c);
         if(!p.contains("token"))return "";
         try{

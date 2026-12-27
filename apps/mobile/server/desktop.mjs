@@ -45,7 +45,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
   const file = join(dir, 'settings.json')
   const registry = devices(join(dir, 'devices.json'))
   let settings = read(file, { enabled: false, roots: [], relay: '' })
-  let server, tunnel, pin, offer, startupError
+  let server, tunnel, pin, offer, startupError, revoke = registry.revoke
   function status() {
     return {
       enabled: !!server,
@@ -68,6 +68,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
     server.close()
     server.closeAllConnections()
     server = null
+    revoke = registry.revoke
     await closing
   }
   function setRelay() {
@@ -91,6 +92,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
     host.server.listen(port, bind)
     await once(host.server, 'listening')
     server = host.server
+    revoke = host.revoke
     setRelay()
   }
   async function command({ op, roots, relay, secret, id }) {
@@ -156,7 +158,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
         break
       case 'revoke':
         if (!id || !registry.list().some((d) => d.id === id)) throw Error('등록된 기기를 찾을 수 없습니다.')
-        registry.revoke(id)
+        revoke(id)
         break
       default:
         throw Error('지원하지 않는 작업입니다.')
@@ -166,18 +168,21 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
   return { command, stop }
 }
 
-async function run() {
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  const pc = controller(join(homedir(), '.worky-mobile', 'desktop'))
+export async function serveCommands(pc, input, output) {
+  // Leave stdin paused until the iterator can consume every line, including
+  // the status request sent immediately after Rust starts this process.
   await pc.command({ op: 'restore' })
+  const lines = createInterface({ input, crlfDelay: Infinity })
   for await (const line of lines) {
     try {
-      process.stdout.write(JSON.stringify(await pc.command(JSON.parse(line))) + '\n')
+      output.write(JSON.stringify(await pc.command(JSON.parse(line))) + '\n')
     } catch (error) {
-      process.stdout.write(JSON.stringify({ failure: error.message }) + '\n')
+      output.write(JSON.stringify({ failure: error.message }) + '\n')
     }
   }
   await pc.stop()
-  process.exit(0)
 }
-if (process.env.WORKY_DESKTOP_CHILD === '1') run().catch(() => process.exit(1))
+if (process.env.WORKY_DESKTOP_CHILD === '1') {
+  const pc = controller(join(homedir(), '.worky-mobile', 'desktop'))
+  serveCommands(pc, process.stdin, process.stdout).then(() => process.exit(0), () => process.exit(1))
+}

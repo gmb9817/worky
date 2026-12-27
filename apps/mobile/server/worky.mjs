@@ -16,7 +16,12 @@ export class Terminals {
   dispose() {
     this.enabled = false
     clearInterval(this.timer)
-    for (const id of this.views.keys()) this.close(id)
+    this.detachDevice()
+  }
+  detachDevice(device) {
+    for (const [id, view] of this.views) {
+      if (device === undefined || view.device === device) this.close(id)
+    }
   }
   close(id) {
     const v = this.views.get(id)
@@ -25,12 +30,12 @@ export class Terminals {
       v.ws.close()
     }
   }
-  async open(cwd, sessionId) {
+  async open(cwd, sessionId, device) {
     if (!this.enabled) throw Error('PC에서 WORKY_TOKEN_FILE 설정이 필요합니다.')
     if (!/^ws:\/\/127\.0\.0\.1:\d+\/v1\/ws$/.test(this.url)) throw Error('workyd는 로컬 주소만 지원합니다.')
     const token = readFileSync(this.tokenFile, 'utf8').trim()
     const ws = new WebSocket(this.url)
-    const view = { ws, used: Date.now(), events: [], size: 0 }
+    const view = { ws, device, used: Date.now(), events: [], size: 0 }
     const id = randomUUID()
     ws.binaryType = 'arraybuffer'
     const pending = new Map()
@@ -129,12 +134,13 @@ export class Terminals {
       throw error
     }
   }
-  poll({ viewId, input, replies, detach }) {
+  poll({ viewId, input, replies, detach }, device) {
+    const v = this.views.get(viewId)
+    if (v && v.device !== device) throw Error('이 기기에 연결된 터미널이 아닙니다.')
     if (detach) {
       this.close(viewId)
       return {}
     }
-    const v = this.views.get(viewId)
     if (!v || v.closed) throw Error('터미널 연결이 끊겼어요. 다시 열어 주세요.')
     v.used = Date.now()
     if (!v.exited && replies) {
