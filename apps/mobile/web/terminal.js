@@ -1,4 +1,5 @@
 import { api } from './api.js'
+const empty = new Uint8Array(0)
 let term,
   handle,
   view,
@@ -6,10 +7,13 @@ let term,
   size = 13,
   generation = 0
 let inflight = Promise.resolve()
+export function detach(viewId) {
+  api('termPoll', { viewId, detach: true }).catch(() => {})
+}
 export function dispose() {
   generation++
   clearTimeout(timeout)
-  if (view) api('termPoll', { viewId: view.id, detach: true }).catch(() => {})
+  if (view) detach(view.id)
   view = null
   term?.dispose()
   term = null
@@ -37,9 +41,14 @@ export function start(result, onError) {
         const r = await api('termPoll', { viewId: result.id, input })
         if (epoch !== generation) return
         for (const frame of r.events) {
-          if (frame.type === 'reset') term.reset()
-          if (frame.cols && frame.rows) term.resize(frame.cols, frame.rows)
-          if (frame.payload) term.write(Uint8Array.from(atob(frame.payload), (c) => c.charCodeAt(0)))
+          if (frame.type === 'reset' || frame.type === 'resize') {
+            // xterm parses writes asynchronously. Run controls in the same queue as output.
+            term.write(empty, () => {
+              if (epoch !== generation) return
+              if (frame.type === 'reset') term.reset()
+              term.resize(frame.cols, frame.rows)
+            })
+          } else if (frame.payload) term.write(Uint8Array.from(atob(frame.payload), (c) => c.charCodeAt(0)))
         }
         if (r.exited) document.querySelectorAll('.keyInput').forEach((el) => (el.disabled = true))
       })

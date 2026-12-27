@@ -62,6 +62,7 @@ let steps = false,
   ime = false,
   sending = false,
   liveTerminal = false,
+  navigation = 0,
   toastTimer,
   polling = false,
   epoch = 0
@@ -975,6 +976,7 @@ function report() {
 async function sync(force = false, trees = false) {
   if (!connected() || (polling && !force)) return
   const req = ++epoch
+  const requestedId = id
   polling = true
   try {
     const data = await api('sync', {
@@ -983,7 +985,7 @@ async function sync(force = false, trees = false) {
       revision: force || offline ? -1 : state.revision,
       refresh: trees,
     })
-    if (req !== epoch || !connected()) return
+    if (req !== epoch || requestedId !== id || !connected()) return
     const recovered = offline
     offline = false
     if (
@@ -1000,6 +1002,7 @@ async function sync(force = false, trees = false) {
     f = data.active || null
     choice(f)
     if (id && !f) {
+      leave()
       id = ''
       page = 'list'
     }
@@ -1015,6 +1018,7 @@ async function sync(force = false, trees = false) {
     if (!offline || force) error(e)
     offline = true
     if (!connected()) {
+      leave()
       id = ''
       f = null
       page = 'list'
@@ -1028,6 +1032,7 @@ async function sync(force = false, trees = false) {
   }
 }
 async function open(key) {
+  leave()
   id = key
   f = null
   section = 'list'
@@ -1048,6 +1053,7 @@ async function change(op, extra = {}) {
   return result
 }
 function leave() {
+  navigation++
   if (liveTerminal) {
     terminal.dispose()
     liveTerminal = false
@@ -1055,13 +1061,18 @@ function leave() {
   modal = ''
 }
 function back() {
+  const dismiss = !!modal
+  leave()
+  if (dismiss) {
+    render()
+    return true
+  }
   if (!connected() && native && joinMode !== 'scan') {
     joinMode = 'scan'
     render()
     return true
   }
-  if (modal) modal = ''
-  else if (search && page === 'list') {
+  if (search && page === 'list') {
     query = ''
     search = false
   } else if (page === 'files' && dir) return files(dir.split('/').slice(0, -1).join('/'))
@@ -1073,10 +1084,7 @@ function back() {
     page = 'list'
     id = ''
     f = null
-  } else {
-    leave()
-    page = f ? 'thread' : 'list'
-  }
+  } else page = f ? 'thread' : 'list'
   render()
   return true
 }
@@ -1112,17 +1120,51 @@ async function send() {
   }
 }
 
+async function showTerminal(sessionId) {
+  const nav = navigation
+  const origin = page
+  const cwd = () => (f || state.trees[treeIndex])?.cwd
+  const target = { id, cwd: cwd(), sessionId }
+  const current = () =>
+    nav === navigation && page === origin && id === target.id && cwd() === target.cwd
+  render()
+  let result
+  try {
+    result = state.pty ? await api('terminal', target) : { sessions: [] }
+  } catch (e) {
+    if (current()) throw e
+    return
+  }
+  if (!current()) {
+    if (result.id) terminal.detach(result.id)
+    return
+  }
+  if (result.sessions) {
+    terms = result.sessions
+    modal = 'terminal'
+    render()
+    return
+  }
+  page = 'pty'
+  render()
+  liveTerminal = true
+  terminal.start(result, (e) => {
+    liveTerminal = false
+    page = f ? 'thread' : 'list'
+    render()
+    error(e)
+  })
+}
+
 async function perform(key) {
   const [op, arg, value] = key.split(':'),
     n = Number(arg)
   const d = draft()
-  modal = ''
-  if (liveTerminal && op !== 'write' && op !== 'key' && op !== 'plus' && op !== 'minus') leave()
+  if (op === 'back') return back()
+  if (!['write', 'key', 'plus', 'minus'].includes(op)) leave()
   switch (op) {
     case 'close':
       break
-    case 'back':
-      return back()
     case 'tab':
       section = arg
       page = 'list'
@@ -1355,31 +1397,12 @@ async function perform(key) {
       render('draft')
       return
     case 'terminal':
-      terms = state.pty
-        ? (await api('terminal', { id, cwd: (f || state.trees[treeIndex]).cwd })).sessions
-        : []
-      modal = 'terminal'
-      break
+      return showTerminal()
     case 'log':
       page = 'log'
       break
-    case 'pty': {
-      const result = await api('terminal', {
-        id,
-        cwd: (f || state.trees[treeIndex]).cwd,
-        sessionId: arg === 'new' ? 'new' : terms[n].id,
-      })
-      page = 'pty'
-      render()
-      liveTerminal = true
-      terminal.start(result, (e) => {
-        liveTerminal = false
-        page = f ? 'thread' : 'list'
-        render()
-        error(e)
-      })
-      return
-    }
+    case 'pty':
+      return showTerminal(arg === 'new' ? 'new' : terms[n].id)
     case 'key':
       await terminal.key(Object.values(keys)[n])
       return
