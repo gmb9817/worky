@@ -1,0 +1,61 @@
+package dev.sirin.worky;
+
+import android.app.*;
+import android.content.*;
+import android.os.*;
+import java.util.concurrent.*;
+import org.json.JSONObject;
+
+public final class Monitor extends Service {
+    static volatile boolean started;
+    private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
+    private NotificationManager manager;
+    private int active,waiting,errors;
+    private Notification make(String title,String text,boolean live){
+        Notification.Builder b=new Notification.Builder(this,live?"live":"events")
+            .setContentTitle(title).setContentText(text).setContentIntent(Summary.open(this))
+            .setSmallIcon(R.drawable.status).setOnlyAlertOnce(live).setOngoing(live)
+            .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(!live);
+        if(live&&Build.VERSION.SDK_INT>=36){
+            Bundle extras=new Bundle();
+            // Public Notification.EXTRA_REQUEST_PROMOTED_ONGOING key, absent in the 36.0 stubs.
+            extras.putBoolean("android.requestPromotedOngoing",true);
+            b.addExtras(extras).setShortCriticalText("작업 "+active);
+        }
+        return b.build();
+    }
+    @Override public int onStartCommand(Intent intent,int flags,int startId){
+        if(started)return START_NOT_STICKY;
+        started=true;
+        manager=getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel("live","작업 진행 현황",NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel("events","완료와 답변 요청",NotificationManager.IMPORTANCE_DEFAULT));
+        active=intent.getIntExtra("running",0);
+        waiting=intent.getIntExtra("waiting",0);
+        startForeground(11,make("Worky",Summary.text(active,waiting),true));
+        if(waiting>0)manager.notify(12,make("Worky · 답변 필요","PC에서 확인 요청이 도착했어요.",false));
+        worker.scheduleWithFixedDelay(this::poll,1,5,TimeUnit.SECONDS);
+        return START_NOT_STICKY;
+    }
+    private void poll(){
+        try{
+            String result=Connection.post(Connection.address(this),Connection.token(this),"{\"op\":\"status\"}");
+            if(!result.startsWith("200:"))throw new IllegalStateException();
+            if(!started||worker.isShutdown())return;
+            JSONObject data=new JSONObject(result.substring(4));
+            int next=data.getInt("running"),asks=data.getInt("waiting");
+            errors=0;
+            if(asks>waiting)manager.notify(12,make("Worky · 답변 필요","대화에서 요청을 확인하세요.",false));
+            if(asks==0)manager.cancel(12);
+            if(next<active)manager.notify(13,make("Worky · 작업 종료","대화에서 결과를 확인하세요.",false));
+            active=next;waiting=asks;
+            Summary.update(this,next,asks);
+            if(active==0){stopSelf();return;}
+            manager.notify(11,make("Worky",Summary.text(next,asks),true));
+        }catch(Exception e){
+            if(++errors>=3){Summary.update(this,-1,0);stopSelf();}
+        }
+    }
+    @Override public void onDestroy(){started=false;worker.shutdownNow();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+    @Override public IBinder onBind(Intent i){return null;}
+}

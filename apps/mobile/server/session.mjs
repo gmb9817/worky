@@ -1,0 +1,239 @@
+import { randomUUID } from 'node:crypto'
+import { providers } from './providers.mjs'
+
+export class Session {
+  constructor(data, change) {
+    Object.assign(
+      this,
+      {
+        id: randomUUID(),
+        remote: null,
+        name: '새 대화',
+        updated: Date.now(),
+        messages: [],
+        steps: [],
+        pending: [],
+        queue: [],
+        busy: false,
+        models: [],
+        version: 0,
+      },
+      data,
+    )
+    this.listeners = new Map()
+    this.change = change
+  }
+  snapshot() {
+    const { id, name, updated, agent, cwd, remote, messages, steps, model, effort } = this
+    return {
+      id,
+      name,
+      updated,
+      agent,
+      cwd,
+      remote,
+      model,
+      effort,
+      messages: messages.slice(-200),
+      steps: steps.slice(-100),
+    }
+  }
+  view(detail = true) {
+    const { id, name, updated, agent, cwd, model, effort, busy, version, models, pending } = this
+    return {
+      id,
+      name,
+      updated,
+      agent,
+      cwd,
+      model,
+      effort,
+      busy,
+      version,
+      ready: !!this.driver,
+      waiting: pending.length,
+      last: this.messages.at(-1)?.text?.slice(0, 150),
+      ...(detail
+        ? {
+            messages: this.messages.slice(-200),
+            steps: this.steps.slice(-100),
+            models,
+            pending,
+            queue: this.queue.map(({ id, text, effort }) => ({ id, text, effort })),
+            steer: !!this.driver?.steer,
+          }
+        : {}),
+    }
+  }
+  touch() {
+    this.updated = Date.now()
+    this.version++
+    this.change?.()
+  }
+  async connect(Driver = providers[this.agent]) {
+    if (this.driver) return
+    if (this.connecting) return this.connecting
+    const d = new Driver()
+    this.connecting = (async () => {
+      try {
+        const models = await d.init(this)
+        const model = models.find((x) => x.id === this.model) || models.find((x) => x.preferred) || models[0]
+        if (!model) throw Error('사용 가능한 모델이 없어요. PC 로그인을 확인하세요.')
+        this.model = model.id
+        this.models = models
+        if (!model.efforts.includes(this.effort))
+          this.effort = model.efforts.includes(model.default)
+            ? model.default
+            : model.efforts.includes('medium')
+              ? 'medium'
+              : model.efforts[0] || ''
+        this.driver = d
+        this.touch()
+      } catch (e) {
+        d.close()
+        throw e
+      } finally {
+        this.connecting = null
+      }
+    })()
+    return this.connecting
+  }
+  validate(m) {
+    const model = this.models.find((v) => v.id === m.model)
+    if (!model || (m.effort && !model.efforts.includes(m.effort)))
+      throw Error('지원하지 않는 모델 또는 생각 수준입니다.')
+    if (typeof m.text !== 'string' || !m.text.trim() || m.text.length > 32000)
+      throw Error('메시지는 1~32000자여야 합니다.')
+    if (
+      m.photo &&
+      (!model.image ||
+        typeof m.photo !== 'string' ||
+        m.photo.length > 6000000 ||
+        !/^data:image\/(jpeg|png|webp);base64,[a-zA-Z0-9+/]+=*$/.test(m.photo))
+    )
+      throw Error('사진 형식이나 용량을 확인하세요.')
+  }
+  async send(input) {
+    if (!this.driver) throw Error('연결을 먼저 복구하세요.')
+    const { model, effort, text, photo, mode } = input
+    const m = { model, effort, text, photo, id: randomUUID() }
+    this.validate(m)
+    if (this.busy) {
+      if (mode === 'queue' && this.queue.length < 8) {
+        this.queue.push(m)
+        this.touch()
+        return
+      }
+      if (
+        mode !== 'steer' ||
+        !this.driver.steer ||
+        this.starting ||
+        this.stopping ||
+        model !== this.model ||
+        effort !== this.effort
+      )
+        throw Error('현재 작업에는 이 지시를 보낼 수 없습니다. 다음 작업으로 예약하세요.')
+      await this.driver.steer(m)
+      this.message(m)
+      return
+    }
+    if (mode !== 'start') throw Error('현재 작업이 끝났어요. 다시 확인 후 전송하세요.')
+    this.busy = true
+    this.starting = true
+    this.stopping = false
+    this.model = model
+    this.effort = effort
+    this.message(m)
+    try {
+      await this.driver.start(m)
+    } catch (err) {
+      this.finish(err.message)
+      throw err
+    } finally {
+      this.starting = false
+    }
+  }
+  message(m) {
+    const text = (m.photo ? '[사진] ' : '') + m.text
+    if (!this.messages.length) this.name = m.text.split('\n')[0].slice(0, 40)
+    this.messages.push({ mine: true, text, effort: m.effort, model: m.model })
+    this.touch()
+  }
+  delta(text, id) {
+    const last = this.messages.at(-1)
+    if (!last || last.mine || last.id !== id) this.messages.push({ id, text })
+    else last.text += text
+    this.touch()
+  }
+  reply(text, id) {
+    const old = id && this.messages.find((m) => m.id === id)
+    if (old) old.text = text
+    else this.messages.push({ text, id })
+    this.touch()
+  }
+  step(id, title, status, output) {
+    let entry = this.steps.find((s) => s.id === id)
+    if (!entry) {
+      entry = { id, at: Date.now(), title: '도구' }
+      this.steps.push(entry)
+    }
+    if (title) entry.title = title.slice(0, 4000)
+    if (status) entry.status = status
+    if (output) entry.output = output.slice(-6000)
+    this.touch()
+  }
+  request(info, resolve) {
+    const key = randomUUID()
+    this.listeners.set(key, resolve)
+    this.pending.push({ ...info, key })
+    this.touch()
+    return key
+  }
+  drop(key) {
+    this.listeners.delete(key)
+    this.pending = this.pending.filter((r) => r.key !== key)
+    this.touch()
+  }
+  answer({ key, value }) {
+    const r = this.pending.find((r) => r.key === key)
+    if (!r) throw Error('이미 처리된 요청입니다.')
+    if (r.questions) {
+      if (!r.questions.every((q) => typeof value?.[q.id]?.answers?.[0] === 'string'))
+        throw Error('모든 질문에 답하세요.')
+    } else if (!r.choices.includes(value)) throw Error('권한 범위가 일치하지 않습니다.')
+    this.listeners.get(key)(value)
+    this.drop(key)
+  }
+  cancel(id) {
+    this.queue = this.queue.filter((x) => x.id !== id)
+    this.touch()
+  }
+  async stop() {
+    if (!this.busy || this.starting || !this.driver) throw Error('중지할 작업이 없습니다.')
+    this.stopping = true
+    try {
+      await this.driver.stop()
+    } catch (err) {
+      this.stopping = false
+      throw err
+    }
+  }
+  finish(error) {
+    if (!this.busy) return
+    this.busy = false
+    this.pending = []
+    this.listeners.clear()
+    if (error || this.stopping) {
+      this.reply((error || '작업 중지') + (this.queue.length ? ' · 예약된 요청도 취소됐어요.' : ''))
+      this.queue = []
+    }
+    this.touch()
+    const next = this.queue.shift()
+    if (next) this.send({ ...next, mode: 'start' }).catch(() => {})
+  }
+  exit(err) {
+    this.driver = null
+    this.finish(err.message)
+    this.touch()
+  }
+}

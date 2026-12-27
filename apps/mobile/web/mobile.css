@@ -1,0 +1,389 @@
+* {
+  box-sizing: border-box;
+}
+html,
+body#wg2 {
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overscroll-behavior: none;
+  background: var(--ground);
+}
+#wg2-device {
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--mobile-bg);
+  font-family: var(--sans, system-ui, 'Malgun Gothic', sans-serif);
+}
+#wg2-device,
+#wg2-device * {
+  -webkit-tap-highlight-color: transparent;
+}
+html[data-theme] {
+  --mobile-bg: var(--panel);
+  --mobile-bar: var(--ground);
+  --surface: var(--editor);
+  --mobile-raised: var(--raised);
+  --mobile-sub: var(--muted);
+  --mobile-ink: var(--text);
+  --mobile-line: var(--border);
+  --mobile-dim: var(--dim);
+  --mobile-accent: var(--accent);
+  --mobile-agent: var(--agent);
+  --mobile-del: var(--del);
+  --mobile-done: var(--done);
+  --mobile-wait: var(--wait);
+  --mobile-blue: var(--fn);
+}
+html[data-theme='graphite'] {
+  --mobile-accent: #6be2cc;
+  --mobile-bg: #15181c;
+  --mobile-bar: #101215;
+  --surface: #1b1e23;
+  --mobile-raised: #272c32;
+}
+html[data-theme='light'] {
+  --mobile-bar: #fafafb;
+  --mobile-bg: #fff;
+  --surface: #f5f6f8;
+}
+html #wg2-device {
+  --ground: var(--mobile-bg);
+  --panel: var(--surface);
+  --top: var(--mobile-bar);
+  --ink: var(--mobile-ink);
+  --raised: var(--mobile-raised);
+  --sub: var(--mobile-sub);
+  --dim: var(--mobile-dim);
+  --line: var(--mobile-line);
+  --accent: var(--mobile-accent);
+  --del: var(--mobile-del);
+  --add: var(--mobile-done);
+  --wait: var(--mobile-wait);
+  --blue: var(--mobile-blue);
+  --agent: var(--mobile-agent);
+  --on: var(--on-accent);
+  --tint: color-mix(in srgb, var(--mobile-accent) 13%, var(--mobile-bg));
+}
+#wg2-screen {
+  flex-direction: row;
+}
+#wg2-screen .column {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+#wg2-screen .pane {
+  overscroll-behavior: auto;
+  overflow-wrap: anywhere;
+}
+#wg2-screen .pane > * {
+  max-width: 860px;
+  margin-inline: auto;
+}
+#wg2-screen .thread .mine {
+  margin-left: auto;
+  margin-right: 0;
+  max-width: min(89%, 730px);
+}
+#wg2-screen .thread {
+  padding-inline: max(16px, calc((100% - 860px) / 2));
+  padding-bottom: 24px;
+}
+#wg2-screen .dock {
+  padding: 9px max(12px, calc((100% - 860px) / 2)) max(env(safe-area-inset-bottom), 9px);
+}
+#wg2-screen .tools .compact {
+  gap: 4px;
+  padding: 0 4px;
+  color: var(--sub);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  justify-content: flex-start;
+}
+#wg2-screen .tools .compact span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#wg2-screen .tools .compact.level {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+#wg2-screen .tools .compact.level:disabled {
+  opacity: 0.8;
+}
+#wg2-screen .picture {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+#wg2-screen .model {
+  overflow-wrap: anywhere;
+  padding: 8px 5px;
+}
+#wg2-screen .sheet {
+  max-width: 580px;
+  margin: 0 auto;
+  overscroll-behavior: contain;
+}
+#wg2-screen .sheet .full {
+  overflow-wrap: anywhere;
+  gap: 8px;
+}
+#wg2-screen .filters button {
+  white-space: nowrap;
+}
+#wg2-screen .filters button:last-child {
+  flex: 0 0 44px;
+}
+#wg2-screen .filters button,
+#wg2-screen .sq,
+#wg2-screen .steps,
+#wg2-screen .actions button,
+#wg2-screen .patch button,
+#wg2-screen button.line {
+  min-height: 48px;
+}
+#wg2-screen button.sq {
+  min-width: 48px;
+  width: 48px;
+}
+#wg2-screen nav {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+#wg2-screen .session {
+  position: relative;
+  padding: 10px 4px;
+  gap: 7px;
+}
+#wg2-screen .session .open {
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+#wg2-screen .session .sq {
+  min-width: 44px;
+  width: 44px;
+}
+#wg2-screen .badge {
+  font-size: 12px;
+  color: var(--accent);
+}
+#wg2-screen .plain {
+  color: var(--sub);
+  font-size: 13px;
+}
+#wg2-screen .stepbox {
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent);
+  background: var(--panel);
+  border-radius: 6px;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+#wg2-screen .stepbox .entry {
+  padding: 9px 0;
+  white-space: pre-wrap;
+}
+#wg2-screen .stepbox .entry + .entry {
+  border-top: 1px solid var(--line);
+}
+#wg2-screen .approval {
+  border: 1px solid var(--wait);
+  background: var(--panel);
+  border-radius: 15px;
+  padding: 14px;
+  margin: 14px 0;
+}
+#wg2-screen .approval .row {
+  flex-wrap: wrap;
+}
+#wg2-screen .approval button {
+  padding: 0 8px;
+  font-size: 13px;
+}
+#wg2-screen pre {
+  font: 13px/1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  margin: 10px 0;
+}
+#wg2-screen .join {
+  max-width: 480px;
+  width: 100%;
+  margin: auto;
+  padding: 22px;
+  overflow: auto;
+}
+#wg2-screen .join .hero {
+  display: block;
+  width: 152px;
+  margin: 0 0 27px;
+}
+#wg2-screen .join h1 {
+  font-size: 22px;
+  margin: 0;
+}
+#wg2-screen .join p {
+  line-height: 1.7;
+  color: var(--sub);
+}
+#wg2-screen .join input,
+#wg2-screen .approval input,
+#wg2-screen .terminalInput {
+  display: block;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  width: 100%;
+  font-size: 16px;
+  padding: 13px 10px;
+  margin: 6px 0 16px;
+}
+#wg2-screen .join .full {
+  justify-content: center;
+  margin-top: 8px;
+}
+#wg2-screen .swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1px solid var(--dim);
+}
+#wg2-screen .terminal-area {
+  background: #101215;
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+}
+#wg2-screen #vt {
+  width: max-content;
+  min-width: 100%;
+}
+#wg2-screen .terminalInput {
+  margin: 0;
+  flex: 1;
+}
+#wg2-screen .keys {
+  display: flex;
+  overflow-x: auto;
+  flex: none;
+  background: var(--panel);
+}
+#wg2-screen .keys button {
+  min-width: 48px;
+  font: 13px var(--mono);
+  color: var(--accent);
+}
+#wg2-screen .rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 15px;
+}
+#wg2-screen .warn {
+  display: block;
+  width: 100%;
+  padding: 5px;
+  min-height: 32px;
+}
+#wg2-screen .activeText {
+  color: var(--accent);
+  font-weight: 600;
+}
+#wg2-screen .log {
+  max-height: 300px;
+  overflow: auto;
+}
+#wg2-screen .tree {
+  font-size: 13px;
+  color: var(--sub);
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+#wg2-screen .column + .column {
+  border-left: 1px solid var(--line);
+}
+#wg2-screen .column.side {
+  flex: 0 0 min(36%, 356px);
+}
+#wg2-screen .field textarea:focus {
+  outline: none;
+}
+#wg2-screen .answer {
+  overflow-wrap: anywhere;
+}
+#wg2-screen .filesCode {
+  font-size: 12px;
+  padding: 9px;
+}
+#toast {
+  position: fixed;
+  bottom: 118px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 95vw;
+  width: max-content;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--raised2);
+  color: var(--text);
+  z-index: 99;
+  overflow-wrap: anywhere;
+  max-height: 45vh;
+  overflow: auto;
+  font: 14px system-ui;
+  box-shadow: 0 4px 25px #0003;
+}
+@media (max-width: 365px) {
+  #wg2-screen .tools button.sq {
+    min-width: 44px;
+    width: 44px;
+  }
+  #wg2-screen .tools .compact {
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+  #wg2-screen .tools .compact .ic {
+    display: none;
+  }
+  #wg2-screen .meta {
+    flex-wrap: wrap;
+  }
+}
+@media (min-width: 800px) {
+  #wg2-screen .join {
+    padding: 34px;
+    background: var(--panel);
+    border-radius: 22px;
+  }
+  #wg2-screen .sheet {
+    border: 1px solid var(--line);
+  }
+}
+@media (max-height: 490px) {
+  #wg2-screen header {
+    min-height: 45px;
+    padding-block: 0;
+  }
+  #wg2-screen .dock {
+    padding-block: 4px;
+  }
+  #wg2-screen .tools button {
+    min-height: 41px;
+  }
+}

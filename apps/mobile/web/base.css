@@ -1,0 +1,654 @@
+#wg2 {
+  display: flex;
+  justify-content: center;
+  padding: 14px 3px;
+  color-scheme: inherit;
+}
+#wg2-device {
+  --ground: light-dark(#fff, #15181c);
+  --panel: light-dark(#f6f7f9, #1b1e23);
+  --top: light-dark(#fbfbfc, #101215);
+  --raised: light-dark(#eceef1, #272c32);
+  --line: light-dark(#dde0e5, #30353d);
+  --ink: light-dark(#15181b, #f2f3f5);
+  --sub: light-dark(#515862, #adb5c1);
+  --dim: light-dark(#636975, #929ba9);
+  --accent: light-dark(#006c5a, #6be2cc);
+  --tint: light-dark(#e2f4ef, #203632);
+  --on: light-dark(#fff, #0e2924);
+  --add: light-dark(#14784b, #69dda7);
+  --del: light-dark(#bd3447, #ff8990);
+  --wait: light-dark(#965400, #ffbe57);
+  --agent: light-dark(#ba502c, #f0926b);
+  --blue: light-dark(#1a66cc, #83b7ff);
+  --mono: 'Geist Mono Variable', 'Geist Mono', Consolas, monospace;
+  width: min(100%, 392px);
+  height: 718px;
+  border-radius: 28px;
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 24px #0002;
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--ground);
+  color: var(--ink);
+  font:
+    14px/1.5 'Geist Variable',
+    Geist,
+    'IBM Plex Sans KR',
+    system-ui,
+    'Malgun Gothic',
+    sans-serif;
+  letter-spacing: -0.25px;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+#wg2-device * {
+  box-sizing: border-box;
+}
+#wg2-device :is(button, input, textarea, select) {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+#wg2-device button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 46px;
+  text-align: left;
+  border-radius: 10px;
+  cursor: pointer;
+}
+#wg2-device button:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+#wg2-device button:active:not(:disabled) {
+  transform: scale(0.987);
+}
+#wg2-device button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+#wg2-device .system {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 22px 3px;
+  line-height: 18px;
+  font-size: 13px;
+  background: var(--top);
+}
+#wg2-device .system span {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #060709;
+  position: absolute;
+  left: calc(50% - 5.5px);
+}
+#wg2-device .gesture {
+  height: 18px;
+  display: grid;
+  place-items: center;
+  background: var(--panel);
+}
+#wg2-device .gesture:after {
+  content: '';
+  height: 4px;
+  width: 98px;
+  border-radius: 8px;
+  background: var(--sub);
+}
+#wg2-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+#wg2-screen .ic {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
+  stroke-width: 1.8;
+}
+#wg2-screen .row,
+#wg2-screen header,
+#wg2-screen nav,
+#wg2-screen .actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+#wg2-screen .flex {
+  flex: 1;
+  min-width: 0;
+}
+#wg2-screen header {
+  background: var(--top);
+  border-bottom: 1px solid var(--line);
+  padding: 4px 6px;
+  min-height: 60px;
+  gap: 0;
+  flex: none;
+}
+#wg2-screen .title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.55px;
+  line-height: 1.5;
+}
+#wg2-screen .meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 400;
+}
+#wg2-screen .sub {
+  color: var(--sub);
+  font-size: 13px;
+}
+#wg2-screen .tiny {
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 400;
+}
+#wg2-screen .teal {
+  color: var(--accent);
+}
+#wg2-screen .add {
+  color: var(--add);
+}
+#wg2-screen .del {
+  color: var(--del);
+}
+#wg2-screen .busy {
+  color: var(--blue);
+}
+#wg2-screen .wait {
+  color: var(--wait);
+}
+#wg2-screen button.sq {
+  min-width: 46px;
+  width: 46px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+#wg2-screen button.full {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+}
+#wg2-screen .pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  padding: 0 17px;
+}
+#wg2-screen .wordmark {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 11px;
+  font-weight: 750;
+  font-size: 23px;
+  letter-spacing: -1.2px;
+}
+#wg2-screen .logo {
+  width: 31px;
+  vertical-align: middle;
+  color: var(--ink);
+}
+#wg2-screen .meta .logo {
+  width: 16px;
+  flex: none;
+  color: var(--accent);
+}
+#wg2-screen .tools .sub:first-child {
+  padding-left: 11px;
+}
+#wg2-screen .mark {
+  display: inline-grid;
+  place-items: center;
+  width: 29px;
+  height: 29px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--raised);
+  color: var(--ink);
+}
+#wg2-screen .mark.c1 {
+  color: var(--agent);
+  background: color-mix(in srgb, var(--agent) 11%, var(--ground));
+}
+#wg2-screen .mark.c2 {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, var(--ground));
+}
+#wg2-screen .thread {
+  padding: 18px 17px 10px;
+  font-size: 15px;
+  line-height: 1.62;
+  white-space: normal;
+}
+#wg2-screen .mine {
+  max-width: 89%;
+  width: fit-content;
+  background: var(--raised);
+  border-radius: 19px 19px 5px 19px;
+  padding: 11px 15px;
+  margin: 2px 0 21px auto;
+  white-space: pre-wrap;
+}
+#wg2-screen .by {
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+#wg2-screen .answer {
+  margin: 4px 0 14px;
+  white-space: pre-wrap;
+}
+#wg2-screen code {
+  color: var(--accent);
+  font: 13px var(--mono);
+  background: var(--tint);
+  padding: 2px 4px;
+  border-radius: 5px;
+}
+#wg2-screen .steps {
+  color: var(--sub);
+  font-size: 13px;
+  gap: 6px;
+  min-height: 44px;
+}
+#wg2-screen .trail {
+  margin: 0 0 14px 7px;
+  border-left: 1px solid var(--line);
+  padding: 0 12px;
+  color: var(--sub);
+  font-size: 13px;
+  line-height: 2;
+}
+#wg2-screen .patch {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 14px;
+  margin: 13px 0 12px;
+  overflow: hidden;
+}
+#wg2-screen .patch button {
+  border-radius: 0;
+  padding: 0 12px;
+  min-height: 47px;
+  font-size: 13px;
+  gap: 8px;
+}
+#wg2-screen .patch .first {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--raised) 50%, var(--panel));
+}
+#wg2-screen .patch button + button {
+  border-top: 1px solid var(--line);
+}
+#wg2-screen .stats {
+  font: 12px var(--mono);
+  display: flex;
+  gap: 7px;
+  letter-spacing: 0;
+}
+#wg2-screen .fname {
+  font: 13px/1.4 var(--mono);
+  letter-spacing: -0.25px;
+}
+#wg2-screen .ts {
+  display: grid;
+  place-items: center;
+  min-width: 17px;
+  height: 16px;
+  font: 700 10px var(--mono);
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 16%, transparent);
+  border-radius: 3px;
+}
+#wg2-screen .repeat {
+  margin: 15px 0;
+  white-space: pre-wrap;
+}
+#wg2-screen .dock {
+  background: var(--panel);
+  padding: 10px 12px 4px;
+  border-top: 1px solid var(--line);
+}
+#wg2-screen .dock .actions {
+  margin: 0 0 5px;
+  gap: 3px;
+}
+#wg2-screen .actions button {
+  font-size: 12px;
+  color: var(--sub);
+  min-height: 44px;
+  padding: 0 9px;
+}
+#wg2-screen .field {
+  background: var(--ground);
+  border: 1px solid color-mix(in srgb, var(--line) 80%, var(--dim));
+  border-radius: 20px;
+  overflow: hidden;
+}
+#wg2-screen .field:focus-within {
+  border-color: var(--accent);
+}
+#wg2-screen .field textarea {
+  display: block;
+  padding: 13px 15px 5px;
+  width: 100%;
+  font-size: 16px;
+  line-height: 23px;
+  resize: none;
+  height: 43px;
+  max-height: 115px;
+  field-sizing: content;
+  outline-offset: -3px;
+}
+#wg2-screen :is(textarea, input)::placeholder {
+  color: var(--dim);
+}
+#wg2-screen .field .tools {
+  gap: 0;
+  padding: 1px 4px 3px;
+}
+#wg2-screen .tools .sub {
+  font-size: 12px;
+}
+#wg2-screen .send span {
+  display: grid;
+  place-items: center;
+  width: 35px;
+  height: 35px;
+  background: var(--accent);
+  color: var(--on);
+  border-radius: 50%;
+}
+#wg2-screen .attach {
+  margin: 7px 10px 0;
+  padding-left: 9px;
+  background: var(--tint);
+  border-radius: 10px;
+  color: var(--accent);
+  font: 12px var(--mono);
+}
+#wg2-screen .quote {
+  padding: 6px 8px;
+  border-left: 2px solid var(--accent);
+  margin-bottom: 5px;
+  font: 12px/1.6 var(--mono);
+  color: var(--accent);
+}
+#wg2-screen .notice {
+  font-size: 13px;
+  padding: 6px 3px 10px;
+  color: var(--sub);
+}
+#wg2-screen .primary {
+  width: 100%;
+  font-weight: 650;
+  background: var(--accent);
+  color: var(--on);
+  border-radius: 14px;
+}
+#wg2-screen .primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 85%, var(--ink));
+}
+#wg2-screen .filters {
+  gap: 5px;
+  display: flex;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--line);
+}
+#wg2-screen .filters button {
+  font-size: 13px;
+  flex: 1;
+  gap: 5px;
+  color: var(--sub);
+  border-radius: 0;
+  min-height: 44px;
+}
+#wg2-screen .filters .active {
+  font-weight: 650;
+  color: var(--accent);
+  box-shadow: 0 2px var(--accent);
+}
+#wg2-screen .section {
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.1px;
+  color: var(--sub);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 17px 0 7px;
+}
+#wg2-screen .session {
+  padding: 12px 7px;
+  gap: 10px;
+  align-items: flex-start;
+}
+#wg2-screen .session .title {
+  font-size: 15px;
+}
+#wg2-screen .session .mark {
+  margin-top: 2px;
+  width: 32px;
+  height: 32px;
+}
+#wg2-screen .ellipsis {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--sub);
+  margin: 4px 0;
+  font-size: 13px;
+}
+#wg2-screen .session.here {
+  background: var(--tint);
+  box-shadow: inset 3px 0 var(--accent);
+}
+#wg2-screen .tag {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+}
+#wg2-screen nav {
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding-top: 3px;
+}
+#wg2-screen nav button {
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  min-height: 55px;
+  color: var(--sub);
+}
+#wg2-screen nav button.active {
+  color: var(--accent);
+  font-weight: 650;
+}
+#wg2-screen .source {
+  padding: 0;
+  background: var(--ground);
+}
+#wg2-screen .diffTop {
+  padding: 15px 15px 12px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+#wg2-screen button.line {
+  font: 13px/1.7 var(--mono);
+  white-space: pre-wrap;
+  letter-spacing: -0.3px;
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 44px;
+  border-radius: 0;
+  gap: 6px;
+  padding: 4px 9px;
+  word-break: break-all;
+}
+#wg2-screen .ln {
+  text-align: right;
+  width: 24px;
+  color: var(--dim);
+  flex: none;
+  font-size: 11px;
+}
+#wg2-screen .added {
+  background: color-mix(in srgb, var(--add) 12%, transparent);
+  color: var(--add);
+}
+#wg2-screen .deleted {
+  background: color-mix(in srgb, var(--del) 12%, transparent);
+  color: var(--del);
+}
+#wg2-screen button.chosen {
+  box-shadow: inset 3px 0 var(--accent);
+  background: var(--tint);
+}
+#wg2-screen .hunk {
+  background: var(--panel);
+  color: var(--sub);
+  font: 12px var(--mono);
+  padding: 10px 15px;
+}
+#wg2-screen .term {
+  padding: 18px;
+  background: var(--top);
+  white-space: pre-wrap;
+  font: 13px/1.85 var(--mono);
+}
+#wg2-screen .listline {
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  padding: 14px 1px;
+  gap: 11px;
+  justify-content: flex-start;
+  display: flex;
+  align-items: center;
+}
+#wg2-screen .floating {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  z-index: 3;
+  background: #05070b66;
+}
+#wg2-screen .sheet {
+  background: var(--panel);
+  border-radius: 22px 22px 0 0;
+  padding: 10px 17px 16px;
+  width: 100%;
+  box-shadow: 0 -4px 24px #0002;
+  max-height: 96%;
+  overflow: auto;
+}
+#wg2-screen .sheet .full {
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 6px;
+}
+#wg2-screen .newtask label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 0;
+  color: var(--sub);
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+#wg2-screen .newtask select {
+  flex: 1;
+  background: var(--ground);
+  color: var(--ink);
+  min-height: 44px;
+  text-align: right;
+  font-size: 16px;
+}
+#wg2-screen .empty {
+  margin: 52px auto 26px;
+  text-align: center;
+}
+#wg2-screen .empty .logo {
+  width: 56px;
+  color: var(--accent);
+}
+#wg2-screen .empty b {
+  display: block;
+  margin-top: 9px;
+  font-size: 19px;
+  letter-spacing: -0.6px;
+}
+#wg2-screen .search {
+  margin: 12px 14px 0;
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 0 9px;
+  gap: 6px;
+}
+#wg2-screen .search input {
+  font-size: 16px;
+  height: 46px;
+}
+#wg2-screen .warn {
+  background: var(--panel);
+  color: var(--wait);
+  font-size: 13px;
+  text-align: center;
+  padding: 7px;
+}
+@media (max-width: 375px) {
+  #wg2-device {
+    height: 710px;
+  }
+  #wg2-screen .pane:not(.source) {
+    padding-inline: 12px;
+  }
+  #wg2-screen .title {
+    font-size: 14px;
+  }
+  #wg2-screen .meta {
+    font-size: 11px;
+  }
+  #wg2-screen .thread {
+    font-size: 14px;
+  }
+  #wg2-screen .filters {
+    padding-inline: 6px;
+  }
+  #wg2-screen .patch button {
+    gap: 6px;
+    padding-inline: 9px;
+  }
+  #wg2-screen .patch .fname {
+    font-size: 12px;
+  }
+}

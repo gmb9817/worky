@@ -1,0 +1,238 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, writeFile, mkdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { spawn, execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { once } from 'node:events'
+import { setTimeout as wait } from 'node:timers/promises'
+import { Session } from '../server/session.mjs'
+import { bridge } from '../server/host.mjs'
+import { Terminals } from '../server/worky.mjs'
+import { browse, changes, diff, worktrees } from '../server/files.mjs'
+import { codexModels, claudeModels, Codex, Gemini } from '../server/providers.mjs'
+
+const sample = { id: 'example', efforts: ['medium', 'high'], default: 'medium', image: true }
+const msg = { model: sample.id, effort: 'medium', text: '한글 입력', mode: 'start' }
+class Fake {
+  log = []
+  async init(c) {
+    this.c = c
+    return [sample]
+  }
+  async start(m) {
+    this.log.push(m)
+  }
+  async steer(m) {
+    this.log.push(m)
+  }
+  async stop() {
+    this.c.finish('interrupted')
+  }
+}
+test('effort discovery and unsupported levels', async () => {
+  assert.deepEqual(
+    codexModels([
+      {
+        model: 'x',
+        supportedReasoningEfforts: ['low', 'high', 'future'].map((reasoningEffort) => ({ reasoningEffort })),
+      },
+    ])[0].efforts,
+    ['low', 'high'],
+  )
+  assert.deepEqual(claudeModels([{ value: 'a', supportedEffortLevels: ['high', 'max'] }])[0].efforts, [
+    'high',
+    'max',
+  ])
+  const s = new Session({})
+  await s.connect(Fake)
+  await assert.rejects(s.send({ ...msg, effort: 'ultra' }))
+  await assert.rejects(s.send({ ...msg, photo: 'javascript:bad' }))
+  assert.equal(s.driver.log.length, 0)
+})
+test('one conversation continues after completion; steering, FIFO, stop and cancellation', async () => {
+  const s = new Session({})
+  await s.connect(Fake)
+  await s.send(msg)
+  await assert.rejects(s.send(msg))
+  await s.send({ ...msg, mode: 'steer', text: '바로 적용' })
+  await s.send({ ...msg, mode: 'queue', text: '취소' })
+  s.cancel(s.queue[0].id)
+  await s.send({ ...msg, mode: 'queue', text: '다음', effort: 'high' })
+  s.finish()
+  await wait(0)
+  assert.equal(s.busy, true)
+  assert.equal(s.driver.log.at(-1).effort, 'high')
+  s.finish()
+  assert.equal(s.busy, false)
+  await s.send({ ...msg, text: '이어서' })
+  await s.send({ ...msg, mode: 'queue', text: '폐기' })
+  await s.stop()
+  assert.equal(s.queue.length, 0)
+  assert.deepEqual(
+    s.driver.log.map((m) => m.text),
+    ['한글 입력', '바로 적용', '다음', '이어서'],
+  )
+})
+test('approvals must refer to a live request and an offered decision', () => {
+  const s = new Session({})
+  let result
+  const key = s.request({ choices: ['decline', 'accept'] }, (v) => (result = v))
+  assert.throws(() => s.answer({ key, value: 'acceptForSession' }))
+  s.answer({ key, value: 'accept' })
+  assert.equal(result, 'accept')
+  assert.throws(() => s.answer({ key, value: 'accept' }))
+})
+test('ACP only offers a thought level for the active model and applies it before prompting', async () => {
+  const s = new Session({ remote: 'remote-id' })
+  const g = new Gemini()
+  g.ctx = s
+  const options = [
+    {
+      category: 'model',
+      id: 'models',
+      currentValue: 'm1',
+      options: [
+        { value: 'm1', name: 'One' },
+        { value: 'm2', name: 'Two' },
+      ],
+    },
+    {
+      category: 'thought_level',
+      id: 'effort',
+      currentValue: 'low',
+      options: [{ value: 'low' }, { value: 'high' }],
+    },
+  ]
+  s.models = g.configure(options)
+  assert.deepEqual(s.models[0].efforts, ['low', 'high'])
+  assert.deepEqual(s.models[1].efforts, [])
+  const calls = []
+  g.rpc = {
+    ask: async (method, params) => {
+      calls.push({ method, params })
+      if (method === 'session/set_config_option')
+        return {
+          configOptions: options.map((x) => (x.id === 'effort' ? { ...x, currentValue: params.value } : x)),
+        }
+      return { stopReason: 'end_turn' }
+    },
+  }
+  await g.start({ model: 'm1', text: 'test', effort: 'high' })
+  assert.equal(calls[0].method, 'session/set_config_option')
+  assert.equal(calls[0].params.value, 'high')
+  assert.equal(calls[1].method, 'session/prompt')
+})
+test('Codex sends selected effort and exact active turn, Gemini maps offered permission IDs', async () => {
+  const c = new Session({ remote: 'thread1', busy: true })
+  const driver = new Codex()
+  const sent = []
+  driver.ctx = c
+  driver.opened = true
+  driver.rpc = {
+    ask: async (method, params) => {
+      sent.push({ method, params })
+      return { turn: { id: 't' } }
+    },
+  }
+  await driver.start(msg)
+  await driver.steer(msg)
+  assert.equal(sent[0].params.effort, 'medium')
+  assert.equal(sent[1].params.expectedTurnId, 't')
+  assert.equal(sent[1].params.effort, undefined)
+  const g = new Gemini()
+  g.ctx = c
+  g.rpc = { write: (v) => sent.push(v) }
+  g.handle({
+    id: 1,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'thread1',
+      toolCall: { title: 'test' },
+      options: [
+        { kind: 'allow_once', optionId: 'one' },
+        { kind: 'allow_always', optionId: 'many' },
+      ],
+    },
+  })
+  c.answer({ key: c.pending[0].key, value: 'accept' })
+  assert.equal(sent.at(-1).result.outcome.optionId, 'one')
+})
+async function repo(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'worky-mobile-'))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }))
+  const run = (...args) => execFileSync('git', args, { cwd: dir, windowsHide: true })
+  run('init', '-b', 'test')
+  await writeFile(join(dir, 'a.txt'), 'one\n')
+  run('add', 'a.txt')
+  run('-c', 'user.name=Worky', '-c', 'user.email=test@example.org', 'commit', '-m', 'fixture')
+  return dir
+}
+test('diff, worktree and repository containment', async (t) => {
+  const cwd = await repo(t)
+  await writeFile(join(cwd, 'a.txt'), 'two\n')
+  await writeFile(join(cwd, '신규.txt'), '안녕')
+  assert.equal((await worktrees([cwd]))[0].branch, 'test')
+  assert.equal((await changes(cwd)).files.length, 2)
+  assert.match((await diff(cwd, 'a.txt')).text, /\+two/)
+  assert.match((await diff(cwd, '신규.txt')).text, /\+안녕/)
+  await assert.rejects(browse(cwd, '../outside'))
+  await assert.rejects(browse(cwd, '.git/config'))
+})
+test('single-use pairing, authorized refresh, revocation', async (t) => {
+  const dir = await repo(t)
+  const host = await bridge([dir], join(dir, 'state'))
+  host.server.listen(0, '127.0.0.1')
+  await once(host.server, 'listening')
+  t.after(() => host.server.close())
+  const request = (token, op) =>
+    fetch('http://127.0.0.1:' + host.server.address().port + '/api', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+      body: JSON.stringify({ op }),
+    })
+  const code = host.issue()
+  const { key } = await (await request(code, 'pair')).json()
+  assert.ok(key)
+  assert.equal((await request(code, 'pair')).status, 401)
+  assert.equal((await request(key, 'sync')).status, 200)
+  host.revoke()
+  assert.equal((await request(key, 'sync')).status, 401)
+})
+const exe = resolve('dist', process.platform === 'win32' ? 'workyd.exe' : 'workyd')
+test(
+  'workyd live terminal receives explicit input and survives detach',
+  { skip: !existsSync(exe), timeout: 20000 },
+  async (t) => {
+    const cwd = await repo(t)
+    const config = join(cwd, 'private')
+    await mkdir(config)
+    const child = spawn(exe, ['-addr', '127.0.0.1:0', '-config-dir', config], { windowsHide: true })
+    t.after(() => child.kill())
+    const [data] = await once(child.stderr, 'data')
+    const addr = String(data).match(/127\.0\.0\.1:\d+/)?.[0]
+    assert.ok(addr)
+    const term = new Terminals('ws://' + addr + '/v1/ws', join(config, 'token'))
+    const view = await term.open(cwd, 'new')
+    t.after(() => term.close(view.id))
+    await wait(700)
+    term.poll({ viewId: view.id, input: 'echo WORKY_MOBILE_CHECK\r' })
+    let output = ''
+    for (let i = 0; i < 35; i++) {
+      await wait(150)
+      for (const e of term.poll({ viewId: view.id }).events)
+        if (e.type === 'output') output += Buffer.from(e.payload, 'base64').toString()
+      if (output.includes('WORKY_MOBILE_CHECK')) break
+    }
+    assert.ok(output.includes('WORKY_MOBILE_CHECK'))
+    term.close(view.id)
+    const sessions = await term.open(cwd)
+    assert.ok(sessions.sessions.some((s) => s.id === view.session.id && s.status === 'running'))
+    const reattached = await term.open(cwd, view.session.id)
+    term.poll({ viewId: reattached.id, input: 'exit\r' })
+    term.close(reattached.id)
+    child.kill()
+    await once(child, 'close')
+  },
+)

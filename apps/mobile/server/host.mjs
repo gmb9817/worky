@@ -1,0 +1,214 @@
+import http from 'node:http'
+import { randomBytes, createHash } from 'node:crypto'
+import { homedir, hostname } from 'node:os'
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import path from 'node:path'
+import { Session } from './session.mjs'
+import { providers } from './providers.mjs'
+import { browse, changes, diff, worktrees } from './files.mjs'
+import { Terminals } from './worky.mjs'
+
+const staticRoot = fileURLToPath(new URL('../dist/web/', import.meta.url))
+const mime = {
+  html: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  png: 'image/png',
+}
+export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile')) {
+  roots = roots.map((p) => realpathSync(p))
+  let trees = await worktrees(roots)
+  if (!trees.length) throw Error('Git 작업 폴더를 확인하세요.')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const cache = path.join(dir, createHash('sha256').update(JSON.stringify(roots)).digest('hex') + '.json')
+  const history = existsSync(cache) ? JSON.parse(readFileSync(cache, 'utf8')) : []
+  const sessions = new Map()
+  let revision = 0,
+    timer
+  function persist() {
+    clearTimeout(timer)
+    timer = null
+    const saved = history
+      .filter((s) => !sessions.has(s.id))
+      .concat([...sessions.values()].map((s) => s.snapshot()))
+    writeFileSync(cache + '.tmp', JSON.stringify(saved), { mode: 0o600 })
+    renameSync(cache + '.tmp', cache)
+  }
+  function touch() {
+    revision++
+    if (!timer) timer = setTimeout(persist, 800)
+  }
+  const valid = (cwd) => trees.some((t) => t.cwd === cwd)
+  for (const s of history) if (valid(s.cwd)) sessions.set(s.id, new Session(s, touch))
+  const term = new Terminals(
+    process.env.WORKY_WS || 'ws://127.0.0.1:7433/v1/ws',
+    process.env.WORKY_TOKEN_FILE,
+  )
+  function counts() {
+    const all = [...sessions.values()]
+    return {
+      running: all.filter((s) => s.busy).length,
+      waiting: all.filter((s) => s.pending.length).length,
+      revision,
+    }
+  }
+  async function route(b) {
+    const s = sessions.get(b.id)
+    switch (b.op) {
+      case 'status':
+        return counts()
+      case 'sync': {
+        if (b.refresh) {
+          trees = await worktrees(roots)
+          revision++
+        }
+        if (b.revision === revision) return { same: true }
+        return {
+          host: hostname(),
+          trees,
+          pty: term.enabled,
+          revision,
+          list: [...sessions.values()].filter((x) => valid(x.cwd)).map((x) => x.view(false)),
+          active: s && valid(s.cwd) ? s.view() : null,
+        }
+      }
+      case 'create': {
+        if (!valid(b.cwd) || !Object.hasOwn(providers, b.agent))
+          throw Error('프로젝트와 에이전트를 확인하세요.')
+        const next = new Session({ cwd: b.cwd, agent: b.agent }, touch)
+        await next.connect()
+        sessions.set(next.id, next)
+        touch()
+        return next.view()
+      }
+      case 'termPoll':
+        return term.poll(b)
+    }
+    const cwd = s?.cwd ?? b.cwd
+    if (!valid(cwd)) throw Error('등록되지 않은 작업 폴더입니다.')
+    switch (b.op) {
+      case 'files':
+        return browse(cwd, b.path || '')
+      case 'changes':
+        return changes(cwd)
+      case 'diff':
+        return diff(cwd, b.path)
+      case 'terminal':
+        return term.open(cwd, b.sessionId)
+    }
+    if (!s) throw Error('대화를 찾을 수 없습니다.')
+    switch (b.op) {
+      case 'connect':
+        await s.connect()
+        break
+      case 'choose':
+        await s.driver.choose(b.model)
+        break
+      case 'send':
+        await s.send(b)
+        break
+      case 'stop':
+        await s.stop()
+        break
+      case 'cancel':
+        s.cancel(b.key)
+        break
+      case 'answer':
+        s.answer(b)
+        break
+      default:
+        throw Error('알 수 없는 요청')
+    }
+    return s.view()
+  }
+
+  // Each code is single-use, expires quickly, and is replaced with a random device token.
+  const devices = new Set()
+  let offer
+  function issue() {
+    offer = { code: randomBytes(10).toString('hex'), expires: Date.now() + 300000 }
+    return offer.code
+  }
+  const server = http.createServer(async (req, res) => {
+    const json = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' })
+      res.end(JSON.stringify(value))
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'",
+    )
+    try {
+      if (req.method === 'GET') {
+        const name = req.url === '/' ? 'index.html' : req.url.slice(1)
+        const type = mime[name.split('.').pop()]
+        if (!/^[a-z0-9-]+\.(html|js|mjs|png|css)$/.test(name) || !type) return json({}, 404)
+        const data = readFileSync(path.join(staticRoot, name))
+        res.writeHead(200, { 'Content-Type': type })
+        res.end(data)
+        return
+      }
+      if (req.url !== '/api' || req.method !== 'POST' || req.headers['content-type'] !== 'application/json')
+        return json({}, 400)
+      const token = req.headers.authorization?.replace(/^Bearer /, '')
+      const pair = offer && token === offer.code && Date.now() < offer.expires
+      if (!pair && !devices.has(token))
+        return json({ error: '인증이 만료됐어요. PC에서 새 연결 코드를 발급하세요.' }, 401)
+      const chunks = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > 6500000) return json({}, 413)
+        chunks.push(chunk)
+      }
+      const b = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      if (pair) {
+        if (b.op !== 'pair' || offer?.code !== token) return json({}, 403)
+        offer = null
+        const key = randomBytes(32).toString('hex')
+        devices.add(key)
+        return json({ key, host: hostname() })
+      }
+      if (!devices.has(token)) return json({}, 401)
+      if (b.op === 'forget') {
+        devices.delete(token)
+        return json({})
+      }
+      json(await route(b))
+    } catch (err) {
+      json({ error: err.message }, 400)
+    }
+  })
+  const revoke = () => {
+    offer = null
+    devices.clear()
+    for (const id of term.views.keys()) term.close(id)
+  }
+  server.on('close', () => {
+    revoke()
+    for (const s of sessions.values()) s.driver?.close()
+    if (timer) persist()
+  })
+  return { server, issue, revoke }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { server, issue, revoke } = await bridge(
+    process.argv.length > 2 ? process.argv.slice(2) : [process.cwd()],
+  )
+  const show = () => console.log('Worky · 일회용 연결 코드 (5분)  ' + issue())
+  server.listen(7463, '127.0.0.1', () => {
+    console.log('http://127.0.0.1:7463 · 승인된 기기는 이 PC에서 코드를 실행할 수 있습니다.')
+    console.log('Enter = 새 연결 코드 / revoke = 모든 기기 연결 해제 / Ctrl+C = 종료')
+    show()
+    if (process.stdin.isTTY)
+      process.stdin.on('data', (line) => (line.toString().trim() === 'revoke' ? revoke() : show()))
+  })
+  process.once('SIGINT', () => {
+    server.close(() => process.exit())
+    server.closeAllConnections()
+  })
+}

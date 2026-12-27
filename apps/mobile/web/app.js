@@ -1,0 +1,1444 @@
+import { agent, action, button as btn, esc, icon, logo, names } from './icons.js'
+import { api, connected, pair, clear, enterDemo, preview, native, address } from './api.js'
+import * as terminal from './terminal.js'
+const root = document.querySelector('#wg2-screen')
+const wide = matchMedia('(min-width:800px)')
+const labels = {
+  none: '없음',
+  minimal: '최소',
+  low: '낮음',
+  medium: '보통',
+  high: '높음',
+  xhigh: '매우 높음',
+  extra: '매우 높음',
+  max: '최대',
+}
+const decisions = {
+  decline: '거절',
+  cancel: '취소',
+  accept: '이번만 허용',
+  acceptForSession: '세션 동안 허용',
+}
+const agents = ['codex', 'claude', 'gemini', 'agy']
+const themes = ['graphite', 'neutral', 'charcoal', 'light']
+const read = (key, fallback) => JSON.parse(localStorage.getItem('wg:' + key) || 'null') ?? fallback
+const save = (key, value) => localStorage.setItem('wg:' + key, JSON.stringify(value))
+const prefs = read('prefs', {
+  theme: 'graphite',
+  group: false,
+  agent: 'codex',
+  notify: false,
+  star: [],
+  seen: {},
+})
+let state = { list: [], trees: [], revision: -1 },
+  f = null,
+  id = '',
+  page = 'list',
+  section = 'list',
+  modal = '',
+  filter = '전체',
+  repo = '',
+  query = '',
+  search = false
+let dir = '',
+  directory = {},
+  fileText = '',
+  changed = [],
+  patch = '',
+  picked = -1,
+  diffPath = '',
+  rawLines = [],
+  pathName = '',
+  terms = [],
+  treeIndex = 0,
+  agentIndex = agents.indexOf(prefs.agent)
+let steps = false,
+  fold = false,
+  offline = false,
+  loading = false,
+  ime = false,
+  sending = false,
+  liveTerminal = false,
+  toastTimer,
+  polling = false,
+  epoch = 0
+const drafts = new Map()
+function draft() {
+  if (!drafts.has(id)) drafts.set(id, { text: '', ref: null, photo: '', mode: 'queue' })
+  return drafts.get(id)
+}
+function setting() {
+  save('prefs', prefs)
+  document.documentElement.dataset.theme = prefs.theme
+}
+function toast(t) {
+  const el = document.querySelector('#toast')
+  el.textContent = String(t).slice(0, 500)
+  el.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (el.hidden = true), 4200)
+}
+function error(e) {
+  toast(e.message || e)
+}
+const tree = (cwd) => state.trees.find((t) => t.cwd === cwd) || { project: '—', branch: '—' }
+const fmt = (ts) => new Date(ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })
+const mark = (s) => agent(agents.indexOf(s.agent))
+const tag = (s) =>
+  s.waiting
+    ? '<span class="tag wait">' + icon('wait', 14) + '답변 필요</span>'
+    : s.busy
+      ? '<span class="tag busy">' + icon('busy', 14) + '진행 중</span>'
+      : !s.ready
+        ? '<span class="tag">' + icon('resume', 14) + '재개</span>'
+        : ''
+const counts = () => ({
+  running: state.list.filter((x) => x.busy).length,
+  waiting: state.list.filter((x) => x.waiting).length,
+})
+const project = (s) => esc(tree(s.cwd).project)
+const branch = (s) => esc(tree(s.cwd).branch)
+const meta = (s) => (project(s) === 'Worky' ? logo : '') + project(s) + ' · ' + icon('branch', 14) + branch(s)
+const model = () => f?.models.find((m) => m.id === draft().model)
+function choice(s) {
+  if (!s) return
+  const d = draft()
+  if (!s.models.some((m) => m.id === d.model && (!d.effort || m.efforts.includes(d.effort)))) {
+    d.model = s.model
+    d.effort = s.effort || ''
+  }
+}
+function brand() {
+  return '<img width="100" alt="Worky" src="logo' + (prefs.theme === 'light' ? '' : '-dark') + '.png">'
+}
+function join() {
+  return (
+    '<div class="join"><div class="hero">' +
+    brand() +
+    '</div><h1>PC에서 하던 작업을 이어가세요</h1><p>PC에서 Worky 모바일 브리지를 실행하고 표시된 일회용 코드를 입력하세요. 연결한 기기는 PC에서 명령을 실행할 수 있습니다.</p>' +
+    (native
+      ? '<label>PC 주소<input type="url" id="address" value="' +
+        esc(address()) +
+        '" autocapitalize="none" spellcheck="false"></label>'
+      : '') +
+    '<label>연결 코드<input type="password" autocomplete="off" id="pair" placeholder="PC에 표시된 20자리 코드"></label>' +
+    btn('pair', loading ? '연결 중…' : 'PC 연결', 'primary', '', loading) +
+    btn('demo', '예시 대화 둘러보기', 'teal full') +
+    '</div>'
+  )
+}
+function header(title, sub = '', right = '', back = 'back') {
+  return (
+    '<header>' +
+    action(back, 'back', '뒤로') +
+    '<div class="flex"><div class="title">' +
+    esc(title) +
+    '</div><div class="meta">' +
+    sub +
+    '</div></div>' +
+    right +
+    '</header>'
+  )
+}
+function tabbar() {
+  return (
+    '<nav>' +
+    ['list', 'projects', 'settings']
+      .map((key, i) =>
+        btn(
+          'tab:' + key,
+          icon(['chat', 'folder', 'gear'][i], 21) + ['대화', '프로젝트', '설정'][i],
+          key === section ? 'active' : '',
+        ),
+      )
+      .join('') +
+    '</nav>'
+  )
+}
+function sorted() {
+  return state.list
+    .filter(
+      (s) =>
+        (!repo || tree(s.cwd).project === repo) &&
+        [s.name, s.last, tree(s.cwd).project, tree(s.cwd).branch, s.agent]
+          .join(' ')
+          .toLowerCase()
+          .includes(query.toLowerCase()) &&
+        (filter === '전체' || (filter === '답변 필요' ? s.waiting : s.busy)),
+    )
+    .sort((a, b) => b.updated - a.updated)
+}
+function rows() {
+  const groups = new Map()
+  groups.set('즐겨찾기', [])
+  for (const s of sorted()) {
+    const group = prefs.star.includes(s.id) ? '즐겨찾기' : prefs.group ? tree(s.cwd).project : '최근 대화'
+    if (!groups.has(group)) groups.set(group, [])
+    groups.get(group).push(s)
+  }
+  let html = ''
+  for (const [label, items] of groups) {
+    if (!items.length) continue
+    html += '<div class="section">' + esc(label) + ' · ' + items.length + '</div>'
+    for (const s of items) {
+      const unread = (prefs.seen[s.id] || 0) < s.updated && s.id !== id
+      const starred = prefs.star.includes(s.id)
+      html +=
+        '<div class="session row ' +
+        (id === s.id ? 'here' : '') +
+        '">' +
+        btn(
+          'open:' + s.id,
+          mark(s) +
+            '<span class="flex"><span class="row">' +
+            (unread ? '<span class="badge" aria-label="읽지 않음">●</span>' : '') +
+            '<span class="title flex">' +
+            esc(s.name) +
+            '</span><span class="tiny">' +
+            fmt(s.updated) +
+            '</span></span>' +
+            '<span class="ellipsis">' +
+            esc(
+              drafts.get(s.id)?.text ? '초안 · ' + drafts.get(s.id).text : s.last || '첫 메시지를 입력하세요',
+            ) +
+            '</span><span class="meta">' +
+            project(s) +
+            ' · ' +
+            branch(s) +
+            '<span class="flex"></span>' +
+            tag(s) +
+            '</span></span>',
+          'flex open',
+        ) +
+        btn(
+          'star:' + s.id,
+          starred ? '★' : '☆',
+          starred ? 'sq teal' : 'sq plain',
+          starred ? '즐겨찾기 해제' : '즐겨찾기 추가',
+        ) +
+        '</div>'
+    }
+  }
+  return (
+    html ||
+    '<div class="empty">' + logo + '<b>대화가 없어요</b>' + btn('new', '새 대화 시작', 'teal') + '</div>'
+  )
+}
+function home() {
+  const bar =
+    '<header><div class="wordmark">' +
+    brand() +
+    '</div><span class="flex"></span>' +
+    (section === 'list' ? action('search', 'search', '대화 검색') : action('refresh', 'resume', '새로고침')) +
+    action('new', 'new', '새 대화') +
+    '</header>'
+  if (section === 'projects') {
+    const repos = [...new Set(state.trees.map((t) => t.project))]
+    return (
+      bar +
+      '<div class="pane">' +
+      repos
+        .map(
+          (r) =>
+            '<div class="section">' +
+            esc(r) +
+            '</div>' +
+            state.trees
+              .map((t, i) =>
+                t.project !== r
+                  ? ''
+                  : btn(
+                      'project:' + i,
+                      icon('branch') +
+                        '<span class="flex">' +
+                        esc(t.branch) +
+                        '<span class="meta">' +
+                        esc(t.cwd) +
+                        '</span></span>' +
+                        icon('next', 15),
+                      'full listline',
+                    ),
+              )
+              .join(''),
+        )
+        .join('') +
+      '</div>' +
+      tabbar()
+    )
+  }
+  if (section === 'settings') {
+    const opt = (a, label, value) =>
+      btn(
+        a,
+        '<span class="flex">' + label + '</span><span class="sub">' + value + '</span>' + icon('next', 16),
+        'full listline',
+      )
+    return (
+      bar +
+      '<div class="pane"><div class="section">연결된 기기</div>' +
+      opt('device', esc(state.host), preview() ? '예시 모드' : offline ? '연결 끊김' : '연결됨') +
+      '<div class="section">대화</div>' +
+      opt('agent', '기본 에이전트', names[agents.indexOf(prefs.agent)]) +
+      opt('group', '프로젝트별로 묶기', prefs.group ? '켬' : '끔') +
+      opt('notify', '작업 알림 · 실시간 현황', prefs.notify ? '켬' : '끔') +
+      '<div class="section">화면 테마</div>' +
+      themes
+        .map((t) =>
+          btn(
+            'theme:' + t,
+            '<span class="swatch" style="background:' +
+              { graphite: '#15181c', neutral: '#101010', charcoal: '#332a24', light: '#fafafa' }[t] +
+              '"></span><span class="flex">' +
+              t[0].toUpperCase() +
+              t.slice(1) +
+              '</span>' +
+              (prefs.theme === t ? icon('tick') : ''),
+            'full listline',
+          ),
+        )
+        .join('') +
+      '<div class="section">Worky Mobile · 0.1</div></div>' +
+      tabbar()
+    )
+  }
+  const total = counts()
+  return (
+    (repo ? header(repo, '', action('new', 'new', '새 대화'), 'all') : bar) +
+    (search
+      ? '<div class="search row">' +
+        icon('search') +
+        '<input class="flex" id="search" placeholder="제목, 프로젝트, 브랜치" value="' +
+        esc(query) +
+        '">' +
+        action('search', 'x', '검색 닫기') +
+        '</div>'
+      : '') +
+    '<div class="filters">' +
+    ['전체', '답변 필요', '진행 중']
+      .map((s, i) =>
+        btn(
+          'filter:' + s,
+          s + ' ' + [state.list.length, total.waiting, total.running][i],
+          filter === s ? 'active' : '',
+        ),
+      )
+      .join('') +
+    action('group', 'folder', '프로젝트 그룹 전환') +
+    '</div><div class="pane" id="rows">' +
+    rows() +
+    '</div>' +
+    tabbar()
+  )
+}
+function create() {
+  const options = (items, selected) =>
+    items
+      .map(
+        (s, i) =>
+          '<option value="' + i + '" ' + (i === selected ? 'selected' : '') + '>' + esc(s) + '</option>',
+      )
+      .join('')
+  return (
+    header('새 대화') +
+    '<div class="pane newtask"><div class="empty">' +
+    logo +
+    '<b>작업할 곳을 선택하세요</b></div>' +
+    '<label>' +
+    icon('branch') +
+    '워크트리<select id="tree">' +
+    options(
+      state.trees.map((t) => t.project + ' · ' + t.branch),
+      treeIndex,
+    ) +
+    '</select></label>' +
+    '<label>' +
+    mark({ agent: agents[agentIndex] }) +
+    '에이전트<select id="agent">' +
+    options(names, agentIndex) +
+    '</select></label>' +
+    '<p class="notice">PC에서 선택한 에이전트의 모델과 지원 기능을 확인합니다. 첫 요청은 대화를 연 뒤 보낼 수 있어요.</p>' +
+    btn('create', loading ? '에이전트에 연결 중…' : '대화 열기', 'primary', '', loading || offline) +
+    '</div>'
+  )
+}
+function stats(files) {
+  const sum = (key) => files.reduce((v, x) => v + x[key], 0)
+  return (
+    '<span class="stats"><span class="add">+' +
+    sum('add') +
+    '</span><span class="del">−' +
+    sum('del') +
+    '</span></span>'
+  )
+}
+function changes(all) {
+  if (!changed.length) return all ? '<div class="empty">변경 파일이 없어요.</div>' : ''
+  return (
+    '<div class="patch">' +
+    btn(
+      all ? 'refresh' : 'review',
+      icon('diff', 17) +
+        '<span class="flex">워크트리 변경 ' +
+        changed.length +
+        '개</span>' +
+        stats(changed) +
+        icon(all ? 'resume' : 'next', 16),
+      'full first',
+    ) +
+    changed
+      .slice(0, all ? changed.length : 3)
+      .map((x, i) =>
+        btn(
+          'diff:' + i,
+          icon('file', 16) +
+            '<span class="flex fname">' +
+            esc(all ? x.name : x.name.split('/').pop()) +
+            '</span>' +
+            (x.binary ? '바이너리' : x.new ? '<span class="add">신규</span>' : stats([x])) +
+            icon('next', 14),
+          'full',
+        ),
+      )
+      .join('') +
+    '</div>'
+  )
+}
+function approval(r) {
+  return (
+    '<div class="approval"><b class="wait">' +
+    esc(r.label) +
+    '</b><pre>' +
+    esc(r.detail) +
+    '</pre>' +
+    (r.questions
+      ? r.questions
+          .map(
+            (q, i) =>
+              '<label>' +
+              esc(q.question) +
+              '<input id="a' +
+              i +
+              '" list="l' +
+              i +
+              '"><datalist id="l' +
+              i +
+              '">' +
+              (q.options || []).map((o) => '<option value="' + esc(o.label) + '">').join('') +
+              '</datalist></label>',
+          )
+          .join('') + btn('answer:' + r.key, '답변 보내기', 'primary')
+      : '<div class="row">' +
+        r.choices
+          .map((v) =>
+            btn('approve:' + r.key + ':' + v, decisions[v], v === 'accept' ? 'teal' : 'plain', '', offline),
+          )
+          .join('') +
+        '</div>') +
+    '</div>'
+  )
+}
+function composer() {
+  if (!f.ready)
+    return (
+      '<div class="dock">' +
+      btn(
+        'resume',
+        icon('resume') + (loading ? '연결 중…' : '대화 이어하기'),
+        'primary',
+        '',
+        loading || offline,
+      ) +
+      btn('new', '같은 브랜치에서 새 대화', 'full teal') +
+      '</div>'
+    )
+  const d = draft(),
+    m = model()
+  const queue = f.busy && d.mode === 'queue'
+  return (
+    '<div class="dock">' +
+    f.queue
+      .map(
+        (q) =>
+          '<div class="row notice"><span class="flex ellipsis">예약 · ' +
+          esc(q.text) +
+          '</span>' +
+          btn('cancel:' + q.id, '취소', 'teal') +
+          '</div>',
+      )
+      .join('') +
+    (f.busy
+      ? '<div class="row">' +
+        btn(
+          'mode',
+          queue ? '작업 후 전송 ' + icon('down', 14) : '즉시 지시 ' + icon('down', 14),
+          'teal',
+          '',
+          !f.steer,
+        ) +
+        '<span class="flex"></span>' +
+        btn('stop', icon('stop', 15) + '중지', 'del', '', offline) +
+        '</div>'
+      : '') +
+    '<div class="field">' +
+    (d.ref
+      ? '<div class="attach row"><span class="flex">' +
+        esc(d.ref.label) +
+        '</span>' +
+        action('unref', 'x', '인용 제거') +
+        '</div>'
+      : '') +
+    (d.photo
+      ? '<div class="attach row"><img class="picture" alt="첨부 사진" src="' +
+        esc(d.photo) +
+        '"><span class="flex">사진 1장</span>' +
+        action('unphoto', 'x', '사진 삭제') +
+        '</div>'
+      : '') +
+    '<textarea id="draft" rows="1" maxlength="16000" placeholder="' +
+    (offline
+      ? '연결 끊김 · 초안 작성 가능'
+      : queue
+        ? '다음에 할 작업'
+        : f.busy
+          ? '현재 작업에 추가 지시'
+          : f.messages.length
+            ? '추가로 요청할 내용'
+            : '어떤 작업을 할까요?') +
+    '">' +
+    esc(d.text) +
+    '</textarea>' +
+    '<div class="row tools">' +
+    action('attach', 'plus', '사진, 파일, 명령어') +
+    btn(
+      'model',
+      '<span>' + esc(m?.label || f.agent) + '</span>' + icon('down', 13),
+      'compact flex',
+      '모델 선택',
+      f.busy && !queue,
+    ) +
+    btn(
+      'effort',
+      m?.efforts.length
+        ? '생각 · ' + esc(labels[d.effort] || d.effort || '기본') + icon('down', 13)
+        : '모델 기본값',
+      'compact level',
+      '생각 수준 선택',
+      !m?.efforts.length || (f.busy && !queue),
+    ) +
+    action('voice', 'mic', '음성 입력') +
+    btn(
+      'send',
+      '<span>' + icon(queue ? 'sendlater' : 'up', 22) + '</span>',
+      'sq send',
+      queue ? '다음 요청 예약' : '메시지 보내기',
+      sending || offline || !d.text.trim(),
+    ) +
+    '</div></div></div>'
+  )
+}
+function timeline() {
+  return f.steps
+    .map(
+      (s) =>
+        '<div class="entry"><span class="tiny">' +
+        fmt(s.at) +
+        ' · ' +
+        esc(s.status) +
+        '</span><br>' +
+        esc(s.title) +
+        (s.output ? '<pre class="log">' + esc(s.output) + '</pre>' : '') +
+        '</div>',
+    )
+    .join('')
+}
+function chat() {
+  if (!f) return '<div class="empty">' + logo + '<b>대화를 선택하세요</b></div>'
+  const heading =
+    (!wide.matches ? action('back', 'back', '대화 목록') : '') +
+    btn(
+      'switch',
+      '<span class="flex"><span class="row title">' +
+        esc(f.name.slice(0, 21)) +
+        icon('down', 14) +
+        '</span><span class="meta">' +
+        meta(f) +
+        '</span></span>',
+      'flex',
+      '대화 전환',
+    ) +
+    action('terminal', 'shell', '터미널') +
+    action('menu', 'more', '작업 메뉴')
+  let history = f.messages
+    .map((m) =>
+      m.mine
+        ? '<div class="mine">' + esc(m.text) + '</div>'
+        : '<div class="row by">' +
+          mark(f) +
+          names[agents.indexOf(f.agent)] +
+          '</div><div class="answer">' +
+          esc(m.text) +
+          '</div>',
+    )
+    .join('')
+  if (!history)
+    history =
+      '<div class="empty">' +
+      logo +
+      '<b>' +
+      project(f) +
+      '에서 시작하기</b><div class="sub">' +
+      branch(f) +
+      '</div></div>'
+  return (
+    '<header>' +
+    heading +
+    '</header><div class="pane thread">' +
+    history +
+    (f.steps.length
+      ? btn(
+          'steps',
+          icon('done', 15) + '작업 기록 ' + f.steps.length + '개' + icon(steps ? 'down' : 'next', 14),
+          'steps',
+        ) + (steps ? '<div class="stepbox">' + timeline() + '</div>' : '')
+      : '') +
+    (f.busy && !f.pending.length ? '<div class="busy sub">작업 중…</div>' : '') +
+    changes(false) +
+    f.pending.map(approval).join('') +
+    '</div>' +
+    composer()
+  )
+}
+
+function explorer() {
+  const body = directory.entries
+    ? directory.entries
+        .map((x, i) =>
+          btn(
+            'browse:' + i,
+            icon(x.dir ? 'folder' : 'file') +
+              '<span class="flex">' +
+              esc(x.name) +
+              '</span>' +
+              icon('next', 15),
+            'full listline',
+          ),
+        )
+        .join('') + (directory.truncated ? '처음 3,000개만 표시됩니다.' : '')
+    : '<pre class="filesCode">' + esc(directory.text) + '</pre>'
+  return (
+    header('파일 탐색기', meta(f)) +
+    '<div class="pane"><div class="tree">' +
+    esc(dir || '/') +
+    '</div>' +
+    body +
+    '</div>' +
+    (directory.entries ? '' : '<div class="dock">' + btn('ref', '파일을 대화에 참조', 'primary') + '</div>')
+  )
+}
+function review() {
+  if (page === 'review') return header('전체 변경', meta(f)) + '<div class="pane">' + changes(true) + '</div>'
+  let a = 0,
+    b = 0
+  rawLines = []
+  const lines = patch
+    .split('\n')
+    .map((line) => {
+      const h = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
+      if (h) {
+        a = +h[1]
+        b = +h[2]
+        return '<div class="hunk">' + esc(line) + '</div>'
+      }
+      if (!(a || b) || !/^[-+ ]/.test(line)) return ''
+      const k = line[0],
+        n = k === '-' ? a : b
+      if (k !== '+') a++
+      if (k !== '-') b++
+      const i = rawLines.push({ number: n, line, old: k === '-' }) - 1
+      return btn(
+        'line:' + i,
+        '<span class="ln">' +
+          n +
+          '</span><span>' +
+          k +
+          '</span><span class="flex">' +
+          esc(line.slice(1)) +
+          '</span>',
+        'line ' + (k === '+' ? 'added' : k === '-' ? 'deleted' : '') + (picked === i ? ' chosen' : ''),
+      )
+    })
+    .join('')
+  return (
+    header(diffPath.split('/').pop(), branch(f)) +
+    '<div class="pane source">' +
+    lines +
+    '</div><div class="dock">' +
+    btn(
+      'quote',
+      picked < 0 ? '인용할 줄을 선택하세요' : '선택한 줄을 대화에 인용',
+      'primary',
+      '',
+      picked < 0,
+    ) +
+    '</div>'
+  )
+}
+const keys = {
+  Esc: '\x1b',
+  Tab: '\t',
+  'Ctrl+C': '\x03',
+  'Ctrl+D': '\x04',
+  '↑': '\x1b[A',
+  '↓': '\x1b[B',
+  '←': '\x1b[D',
+  '→': '\x1b[C',
+  Enter: '\r',
+}
+function terminalView() {
+  const context = f || state.trees[treeIndex]
+  const zoom = btn('minus', 'A−', 'sq') + btn('plus', 'A+', 'sq')
+  if (page === 'log')
+    return (
+      header('명령 기록', meta(f), zoom) +
+      '<div class="pane term">' +
+      (timeline() || '실행 기록이 없습니다.') +
+      '</div>'
+    )
+  return (
+    header('터미널', meta(context), zoom) +
+    '<div class="terminal-area"><div id="vt"></div></div><div class="keys">' +
+    Object.keys(keys)
+      .map((k, i) => btn('key:' + i, k, 'keyInput'))
+      .join('') +
+    '</div><div class="dock row"><input id="tty" class="terminalInput keyInput" placeholder="터미널에 보낼 입력" autocomplete="off">' +
+    btn('write', '전송', 'teal keyInput') +
+    '</div>'
+  )
+}
+const shortcuts = [
+  ['/files', '파일 탐색기', 'files'],
+  ['/diff', '변경 검토', 'review'],
+  ['/model', '모델 선택', 'model'],
+  ['/effort', '생각 수준', 'effort'],
+  ['/terminal', '터미널', 'terminal'],
+  ['/new', '새 대화', 'new'],
+  ['/review', '코드 리뷰 요청', 'reviewPrompt'],
+]
+function sheet() {
+  const row = (key, label, symbol = 'next', selected = false) =>
+    btn(
+      key,
+      icon(symbol, 18) + '<span class="flex">' + esc(label) + '</span>' + (selected ? icon('tick') : ''),
+      'full model' + (selected ? ' teal' : ''),
+    )
+  const d = draft()
+  let title = '',
+    body = ''
+  switch (modal) {
+    case 'model':
+      title = '모델'
+      body = f.models.map((m, i) => row('choose:' + i, m.label, 'codex', d.model === m.id)).join('')
+      break
+    case 'effort':
+      title = '생각 수준'
+      body =
+        model()
+          ?.efforts.map((e) => row('level:' + e, (labels[e] || e) + ' · ' + e, 'busy', d.effort === e))
+          .join('') || '<p>이 모델은 기본 설정을 사용합니다.</p>'
+      break
+    case 'switch':
+      title = '대화 전환'
+      body = state.list
+        .slice()
+        .sort((a, b) => b.updated - a.updated)
+        .map((s) =>
+          btn(
+            'open:' + s.id,
+            mark(s) +
+              '<span class="flex">' +
+              esc(s.name) +
+              '<span class="meta">' +
+              meta(s) +
+              '</span></span>' +
+              tag(s),
+            'full',
+          ),
+        )
+        .join('')
+      break
+    case 'menu':
+      title = '작업 메뉴'
+      body =
+        row('files', '파일 탐색기', 'folder') +
+        row('review', '전체 변경 검토', 'diff') +
+        row('new', '같은 브랜치에서 새 대화', 'new') +
+        row('star:' + id, prefs.star.includes(id) ? '즐겨찾기 해제' : '즐겨찾기에 추가', 'plus') +
+        row('tab:settings', '설정', 'gear')
+      break
+    case 'attach':
+      title = '메시지에 추가'
+      body =
+        (model()?.image ? row('photo', '사진 선택', 'picture') : '') +
+        row('files', '파일 참조', 'folder') +
+        row('review', '변경된 코드 인용', 'diff') +
+        row('slash', '슬래시 명령어', 'codex')
+      break
+    case 'slash':
+      title = '슬래시 명령어'
+      body = shortcuts.map(([cmd, name, op]) => row('shortcut:' + op, cmd + ' · ' + name)).join('')
+      break
+    case 'agent':
+      title = '기본 에이전트'
+      body = agents
+        .map((v, i) =>
+          row('default:' + i, names[i], ['codex', 'claude', 'gemini', 'gemini'][i], prefs.agent === v),
+        )
+        .join('')
+      break
+    case 'mode':
+      title = '요청 보내기'
+      body =
+        row('next', '작업 후 전송', 'sendlater', d.mode === 'queue') +
+        row('now', '즉시 지시 · 진행 중인 생각 수준 유지', 'up', d.mode === 'steer')
+      break
+    case 'terminal':
+      title = '터미널'
+      body =
+        (f ? row('log', '에이전트 명령 기록', 'shell') : '') +
+        terms
+          .map((t, i) => row('pty:' + i, t.name + (t.status === 'exited' ? ' · 종료' : ''), 'shell'))
+          .join('') +
+        (state.pty
+          ? row('pty:new', '이 워크트리에서 새 터미널', 'plus')
+          : '<p class="sub">실시간 터미널은 PC에서 workyd를 연결하면 사용할 수 있습니다.</p>')
+      break
+    case 'project':
+      title = state.trees[treeIndex].branch
+      body =
+        row('repo', '프로젝트 대화', 'chat') +
+        row('newProject', '이 워크트리에서 새 대화', 'new') +
+        row('terminal', '워크트리 터미널', 'shell')
+      break
+    case 'device':
+      title = state.host
+      body =
+        '<p class="sub">' +
+        (preview() ? '예시 데이터로 동작 중입니다.' : '연결 해제 시 PC의 작업은 계속됩니다.') +
+        '</p>' +
+        row('disconnect', preview() ? '미리보기 나가기' : '기기 연결 해제', 'x')
+      break
+  }
+  return (
+    '<div class="floating"><div class="sheet" role="dialog" aria-modal="true"><div class="row"><b class="title flex">' +
+    esc(title) +
+    '</b>' +
+    action('close', 'x', '닫기') +
+    '</div>' +
+    body +
+    '</div></div>'
+  )
+}
+function render(focus = '', end = false) {
+  if (liveTerminal && page === 'pty') return
+  const pane = root.querySelector('.thread,.main .pane')
+  const offset = pane?.scrollTop || 0
+  const bottom = pane && pane.scrollHeight - pane.clientHeight - offset < 32
+  const sideOffset = root.querySelector('#rows')?.scrollTop || 0
+  const active = document.activeElement
+  const saved =
+    active?.id === 'draft' || active?.id === 'search'
+      ? [active.id, active.selectionStart, active.selectionEnd]
+      : null
+  const valid = connected()
+  const nav = page === 'list'
+  const split = valid && wide.matches && (section === 'list' || !nav)
+  const warning = offline
+    ? btn('refresh', '연결 끊김 · 다시 연결', 'warn')
+    : preview()
+      ? btn('disconnect', '예시 모드 · PC 연결하기', 'warn')
+      : ''
+  let main = ''
+  if (!valid) main = join()
+  else if (nav && !split) main = home()
+  else if (nav)
+    main =
+      '<div class="empty">' + logo + '<b>대화를 선택하세요</b>' + btn('new', '새 대화', 'teal') + '</div>'
+  else if (page === 'new') main = create()
+  else if (page === 'files') main = explorer()
+  else if (page === 'review' || page === 'diff') main = review()
+  else if (page === 'log' || page === 'pty') main = terminalView()
+  else main = chat()
+  root.innerHTML =
+    (split ? '<div class="column side">' + home() + '</div>' : '') +
+    '<div class="column main">' +
+    (valid ? warning : '') +
+    main +
+    '</div>' +
+    (modal && valid ? sheet() : '')
+  if (modal) root.querySelectorAll('.column').forEach((el) => (el.inert = true))
+  const input = root.querySelector('#draft')
+  if (input) grow(input)
+  const rowsEl = root.querySelector('#rows')
+  if (rowsEl) rowsEl.scrollTop = sideOffset
+  const next = root.querySelector('.thread,.main .pane')
+  if (next && next !== rowsEl)
+    next.scrollTop = end || (bottom && next.classList.contains('thread')) ? next.scrollHeight : offset
+  if (modal) root.querySelector('.sheet button')?.focus({ preventScroll: true })
+  else if (focus) root.querySelector('#' + focus)?.focus({ preventScroll: true })
+  else if (saved) {
+    const el = root.querySelector('#' + saved[0])
+    if (el) {
+      el.focus({ preventScroll: true })
+      el.setSelectionRange(saved[1], saved[2])
+    }
+  }
+}
+function grow(el) {
+  el.style.height = 'auto'
+  el.style.height = Math.min(115, Math.max(43, el.scrollHeight + 1)) + 'px'
+}
+function update() {
+  const el = root.querySelector('#draft')
+  if (!el) return
+  draft().text = el.value
+  grow(el)
+  root.querySelector('[data-do="send"]').disabled = sending || ime || offline || !el.value.trim()
+}
+async function refreshChanges() {
+  const before = id
+  if (!id || !f) return
+  const result = await api('changes', { id, cwd: f.cwd })
+  if (before === id) changed = result.files
+}
+function report() {
+  if (preview()) return
+  const { running, waiting } = counts()
+  native?.report(running, waiting, prefs.notify)
+}
+async function sync(force = false, trees = false) {
+  if (!connected() || (polling && !force)) return
+  const req = ++epoch
+  polling = true
+  try {
+    const data = await api('sync', { id, revision: force || offline ? -1 : state.revision, refresh: trees })
+    if (req !== epoch || !connected()) return
+    const recovered = offline
+    offline = false
+    if (!force && !recovered && (data.same || state.revision === data.revision)) return
+    const done = f?.busy && !data.active?.busy
+    state = data
+    f = data.active || null
+    choice(f)
+    if (id && !f) {
+      id = ''
+      page = 'list'
+    }
+    if (f && page === 'thread' && !modal && !document.hidden) {
+      prefs.seen[id] = f.updated
+      setting()
+    }
+    report()
+    if (done || (force && page === 'thread')) await refreshChanges().catch(error)
+    if (req === epoch && !ime && !modal && !root.querySelector('.approval input:focus')) render()
+  } catch (e) {
+    if (req !== epoch) return
+    if (!offline || force) error(e)
+    offline = true
+    if (!connected()) {
+      id = ''
+      f = null
+      page = 'list'
+      modal = ''
+      drafts.clear()
+      offline = false
+    }
+    if (!ime) render()
+  } finally {
+    if (req === epoch) polling = false
+  }
+}
+async function open(key) {
+  id = key
+  f = null
+  section = 'list'
+  page = 'thread'
+  steps = false
+  changed = []
+  await sync(true)
+  if (f) render('', true)
+}
+async function change(op, extra = {}) {
+  const before = id
+  const result = await api(op, { id, ...extra })
+  if (before === id) {
+    f = result
+    choice(f)
+  }
+  await sync(true)
+}
+function leave() {
+  if (liveTerminal) {
+    terminal.dispose()
+    liveTerminal = false
+  }
+  modal = ''
+}
+function back() {
+  if (modal) modal = ''
+  else if (search && page === 'list') {
+    query = ''
+    search = false
+  } else if (page === 'files' && dir) return files(dir.split('/').slice(0, -1).join('/'))
+  else if (page === 'diff') page = 'review'
+  else if (page === 'list' && section !== 'list') section = 'list'
+  else if (page === 'list' && repo) repo = ''
+  else if (page === 'list') return false
+  else if (page === 'thread' || page === 'new') {
+    page = 'list'
+    id = ''
+    f = null
+  } else {
+    leave()
+    page = f ? 'thread' : 'list'
+  }
+  render()
+  return true
+}
+async function files(name) {
+  const data = await api('files', { id, cwd: f.cwd, path: name })
+  dir = name
+  directory = data
+  page = 'files'
+  render()
+  root.querySelector('.main .pane').scrollTop = 0
+}
+async function send() {
+  if (!f || ime || sending || offline) return
+  const d = draft(),
+    text = d.text.trim()
+  if (!text) return
+  const cmd = shortcuts.find((x) => x[0] === text)
+  if (cmd) {
+    d.text = ''
+    await perform(cmd[2])
+    return
+  }
+  const mode = f.busy ? d.mode : 'start'
+  const message = (d.ref ? d.ref.text + '\n\n' : '') + text
+  const sent = d.text,
+    previous = id
+  sending = true
+  update()
+  try {
+    const result = await api('send', {
+      id,
+      text: message,
+      model: d.model,
+      effort: d.effort,
+      mode,
+      photo: d.photo,
+    })
+    if (d.text === sent) d.text = ''
+    d.ref = null
+    d.photo = ''
+    d.mode = 'queue'
+    if (id === previous) f = result
+    await sync(true)
+  } finally {
+    sending = false
+    render('', true)
+  }
+}
+
+async function perform(key) {
+  const [op, arg, value] = key.split(':'),
+    n = Number(arg)
+  const d = draft()
+  modal = ''
+  if (liveTerminal && op !== 'write' && op !== 'key' && op !== 'plus' && op !== 'minus') leave()
+  switch (op) {
+    case 'close':
+      break
+    case 'back':
+      return back()
+    case 'tab':
+      section = arg
+      page = 'list'
+      id = ''
+      f = null
+      search = false
+      repo = query = ''
+      filter = '전체'
+      break
+    case 'demo':
+      enterDemo()
+      offline = false
+      await open('preview0')
+      return
+    case 'disconnect':
+      if (!preview()) await api('forget').catch(() => {})
+      clear()
+      location.reload()
+      return
+    case 'pair': {
+      const code = root.querySelector('#pair').value.trim()
+      if (!code) throw Error('PC에 표시된 연결 코드를 입력하세요.')
+      loading = true
+      try {
+        await pair(code, root.querySelector('#address')?.value.trim())
+        await sync(true)
+      } finally {
+        loading = false
+      }
+      break
+    }
+    case 'refresh':
+      await sync(true, true)
+      if (page === 'review') await refreshChanges()
+      break
+    case 'theme':
+      prefs.theme = arg
+      setting()
+      break
+    case 'default':
+      prefs.agent = agents[n]
+      setting()
+      break
+    case 'notify': {
+      if (!native) throw Error('설치된 갤럭시 앱에서 설정할 수 있어요.')
+      prefs.notify = !prefs.notify
+      setting()
+      if (prefs.notify) native.enableAlerts()
+      report()
+      break
+    }
+    case 'group':
+      prefs.group = !prefs.group
+      setting()
+      toast(prefs.group ? '프로젝트별로 묶었습니다.' : '최근 대화 순으로 정렬했습니다.')
+      break
+    case 'star':
+      prefs.star = prefs.star.includes(arg) ? prefs.star.filter((x) => x !== arg) : [...prefs.star, arg]
+      setting()
+      break
+    case 'filter':
+      filter = arg
+      break
+    case 'search':
+      search = !search
+      query = ''
+      render(search ? 'search' : '')
+      return
+    case 'project':
+      treeIndex = n
+      modal = 'project'
+      break
+    case 'repo':
+      repo = state.trees[treeIndex].project
+      filter = '전체'
+      section = 'list'
+      break
+    case 'all':
+      repo = ''
+      break
+    case 'new':
+    case 'newProject':
+      if (op === 'new')
+        treeIndex = Math.max(
+          0,
+          state.trees.findIndex((t) => (f ? t.cwd === f.cwd : t.project === repo)),
+        )
+      agentIndex = agents.indexOf(prefs.agent)
+      page = 'new'
+      break
+    case 'create': {
+      if (loading) return
+      loading = true
+      render()
+      try {
+        const result = await api('create', { cwd: state.trees[treeIndex].cwd, agent: agents[agentIndex] })
+        await open(result.id)
+      } finally {
+        loading = false
+      }
+      break
+    }
+    case 'open':
+      await open(arg)
+      return
+    case 'resume':
+      loading = true
+      render()
+      try {
+        await change('connect')
+      } finally {
+        loading = false
+      }
+      break
+    case 'menu':
+    case 'switch':
+    case 'model':
+    case 'attach':
+    case 'effort':
+    case 'mode':
+    case 'agent':
+    case 'device':
+    case 'slash':
+      modal = op
+      break
+    case 'level':
+      d.effort = arg
+      break
+    case 'choose': {
+      const m = f.models[n]
+      if (!preview() && ['gemini', 'agy'].includes(f.agent)) {
+        await change('choose', { model: m.id })
+        d.model = f.model
+        d.effort = f.effort
+        break
+      }
+      d.model = m.id
+      d.effort = m.efforts.includes(d.effort)
+        ? d.effort
+        : m.efforts.includes(m.default)
+          ? m.default
+          : m.efforts.includes('medium')
+            ? 'medium'
+            : m.efforts[0] || ''
+      if (!m.image) d.photo = ''
+      break
+    }
+    case 'steps':
+      steps = !steps
+      break
+    case 'now':
+      d.mode = 'steer'
+      d.model = f.model
+      d.effort = f.effort
+      break
+    case 'next':
+      d.mode = 'queue'
+      break
+    case 'send':
+      return send()
+    case 'stop':
+      await change('stop')
+      return
+    case 'cancel':
+      await change('cancel', { key: arg })
+      return
+    case 'approve':
+      if (value === 'acceptForSession' && !confirm('이 세션 동안 같은 범위의 권한을 허용할까요?')) break
+      await change('answer', { key: arg, value })
+      return
+    case 'answer': {
+      const questions = f.pending.find((x) => x.key === arg).questions
+      const answers = Object.fromEntries(
+        questions.map((q, i) => [q.id, { answers: [root.querySelector('#a' + i).value] }]),
+      )
+      await change('answer', { key: arg, value: answers })
+      return
+    }
+    case 'review':
+      await refreshChanges()
+      page = 'review'
+      break
+    case 'diff': {
+      diffPath = changed[n].name
+      const data = await api('diff', { id, cwd: f.cwd, path: diffPath })
+      patch = data.text
+      picked = -1
+      page = 'diff'
+      render()
+      root.querySelector('.source').scrollTop = 0
+      return
+    }
+    case 'line':
+      picked = picked === n ? -1 : n
+      break
+    case 'quote': {
+      const r = rawLines[picked]
+      const label = diffPath + ':' + r.number + (r.old ? ' (변경 전)' : '')
+      d.ref = { label, text: label + '\n> ' + r.line.slice(1) }
+      page = 'thread'
+      render('draft', true)
+      return
+    }
+    case 'files':
+      return files('')
+    case 'browse':
+      return files((dir ? dir + '/' : '') + directory.entries[n].name)
+    case 'ref':
+      d.ref = { label: dir, text: '참조 파일: ' + dir }
+      page = 'thread'
+      render('draft', true)
+      return
+    case 'unref':
+      d.ref = null
+      break
+    case 'unphoto':
+      d.photo = ''
+      break
+    case 'photo':
+      document.querySelector('#photo').click()
+      break
+    case 'voice': {
+      if (native) {
+        native.dictate(id)
+        break
+      }
+      const Speech = window.SpeechRecognition || window.webkitSpeechRecognition
+      if (!Speech) throw Error('기기의 음성 입력을 사용하세요.')
+      const who = id,
+        r = new Speech()
+      r.lang = 'ko-KR'
+      r.onresult = (e) => window.workyVoice(who, e.results[0][0].transcript)
+      r.onerror = () => toast('마이크 권한과 음성 인식을 확인하세요.')
+      r.start()
+      break
+    }
+    case 'shortcut':
+      if (d.text.trim() === '/') d.text = ''
+      return perform(arg)
+    case 'reviewPrompt':
+      d.text += '변경된 코드에서 오류 가능성과 빠진 테스트를 검토해 줘.'
+      render('draft')
+      return
+    case 'terminal':
+      terms = state.pty
+        ? (await api('terminal', { id, cwd: (f || state.trees[treeIndex]).cwd })).sessions
+        : []
+      modal = 'terminal'
+      break
+    case 'log':
+      page = 'log'
+      break
+    case 'pty': {
+      const result = await api('terminal', {
+        id,
+        cwd: (f || state.trees[treeIndex]).cwd,
+        sessionId: arg === 'new' ? 'new' : terms[n].id,
+      })
+      page = 'pty'
+      render()
+      liveTerminal = true
+      terminal.start(result, (e) => {
+        liveTerminal = false
+        page = f ? 'thread' : 'list'
+        render()
+        error(e)
+      })
+      return
+    }
+    case 'key':
+      await terminal.key(Object.values(keys)[n])
+      return
+    case 'write': {
+      const el = root.querySelector('#tty')
+      if (/[\x00-\x1f\x7f]/.test(el.value)) throw Error('제어 문자는 특수키로 보내세요.')
+      await terminal.key(el.value)
+      el.value = ''
+      return
+    }
+    case 'plus':
+    case 'minus':
+      terminal.zoom(op === 'plus' ? 1 : -1)
+      return
+  }
+  render()
+}
+root.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-do]')
+  const key = b?.dataset.do || (e.target.classList.contains('floating') ? 'close' : '')
+  if (key && !b?.disabled)
+    perform(key).catch((e) => {
+      modal = ''
+      render()
+      error(e)
+    })
+})
+root.addEventListener('input', (e) => {
+  if (e.target.id === 'draft') {
+    update()
+    if (!ime && draft().text === '/') {
+      modal = 'slash'
+      render()
+    }
+  }
+  if (e.target.id === 'search') {
+    query = e.target.value
+    root.querySelector('#rows').innerHTML = rows()
+  }
+})
+root.addEventListener('compositionstart', () => {
+  ime = true
+  update()
+})
+root.addEventListener('compositionend', () => {
+  ime = false
+  update()
+})
+root.addEventListener('change', (e) => {
+  if (e.target.id === 'agent') agentIndex = +e.target.value
+  if (e.target.id === 'tree') treeIndex = +e.target.value
+  if (e.target.tagName === 'SELECT') render()
+})
+root.addEventListener('keydown', (e) => {
+  if (e.isComposing || ime) return
+  if (e.key === 'Escape') back()
+  if (e.key === 'Enter' && e.target.id === 'draft' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault()
+    send().catch(error)
+  }
+})
+document.querySelector('#photo').addEventListener('change', async (e) => {
+  const file = e.target.files[0],
+    d = draft()
+  e.target.value = ''
+  if (!file) return
+  try {
+    if (!file.type.startsWith('image/') || file.size > 20000000)
+      throw Error('20 MB 이하의 사진을 선택하세요.')
+    const img = await createImageBitmap(file)
+    const scale = Math.min(1, 1600 / Math.max(img.width, img.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(img.width * scale)
+    canvas.height = Math.round(img.height * scale)
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
+    img.close()
+    d.photo = canvas.toDataURL('image/jpeg', 0.83)
+    render('draft')
+  } catch (e) {
+    error(e)
+  }
+})
+window.workyVoice = (who, text) => {
+  const d = drafts.get(who)
+  if (d && text) {
+    d.text += (d.text ? ' ' : '') + text
+    if (id === who) render('draft')
+  }
+}
+window.workyBack = () => {
+  const used = back()
+  if (used?.catch) used.catch(error)
+  return used !== false
+}
+window.workyPermission = (granted) => {
+  prefs.notify = granted
+  setting()
+  report()
+  render()
+}
+window.addEventListener('pagehide', leave)
+wide.addEventListener('change', () => render())
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) sync(true)
+})
+setting()
+render()
+sync(true)
+setInterval(() => {
+  if (!document.hidden && connected() && !loading && !sending && !ime && !modal) sync()
+}, 1800)
