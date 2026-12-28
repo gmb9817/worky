@@ -29,6 +29,7 @@ test('mobile navigation and terminal bridge', async (t) => {
   const handlers = {}
   const tty = { value: '' }
   const toast = { hidden: true }
+  const termStatus = {}, restart = {}
   const pane = { scrollTop: 0, scrollHeight: 900, clientHeight: 400, classList: { contains: () => false } }
   const fields = { '#tty': tty, '.filters': {}, '#rows': {} }
   const root = {
@@ -101,7 +102,8 @@ test('mobile navigation and terminal bridge', async (t) => {
     window: { WorkyAndroid: phone, Terminal, addEventListener() {} },
     document: {
       documentElement: { dataset: {} },
-      querySelector: (selector) => selector === '#toast' ? toast : root,
+      querySelector: (selector) => ({ '#toast': toast, '#termStatus': termStatus, '#termRestart': restart })[selector] || root,
+      querySelectorAll: (selector) => selector === '.keyInput' ? [tty] : [],
       addEventListener() {},
     },
     matchMedia: () => ({ addEventListener() {} }),
@@ -120,6 +122,43 @@ test('mobile navigation and terminal bridge', async (t) => {
   await import('../web/app.js')
   await tick()
 
+  await t.test('worktree Git checks the viewed patch and requires confirmation to discard', async (t) => {
+    const { GitPanel } = await import('../web/git.js')
+    const panel = new GitPanel('worky')
+    const before = globalThis.confirm
+    t.after(() => {
+      if (before) globalThis.confirm = before
+      else delete globalThis.confirm
+      deferred.delete('gitStatus')
+      deferred.delete('gitPatch')
+    })
+    deferred.add('gitStatus')
+    deferred.add('gitPatch')
+    const status = { files: [{ path: '한글.txt', index: '.', worktree: 'M' }], branches: [], stamp: 'snapshot' }
+    const refresh = panel.refresh()
+    requests.at(-1).reply(status)
+    await refresh
+    const open = panel.select(0, 'work')
+    const req = requests.at(-1)
+    assert.equal(req.file, '한글.txt')
+    assert.equal(req.stamp, 'snapshot')
+    req.reply({ version: 'before', text: '+<script>' })
+    await open
+    assert.match(panel.view(), /&lt;script&gt;/)
+    globalThis.confirm = () => false
+    assert.equal(panel.prepare('discard'), undefined)
+    globalThis.confirm = () => true
+    assert.equal(panel.prepare('discard').version, 'before')
+    const update = panel.refresh()
+    requests.at(-1).reply(status)
+    await tick()
+    const pending = requests.at(-1)
+    assert.equal(pending.op, 'gitPatch')
+    panel.back()
+    pending.reply({ version: 'after', text: 'not visible' })
+    await update
+    assert.equal(panel.patch, null)
+  })
   await t.test('filter totals match the live query even with unavailable preferences', async () => {
     await tap('search')
     handlers.input({ target: { id: 'search', value: '한글 입력 오류 수정' } })
@@ -482,6 +521,21 @@ test('mobile navigation and terminal bridge', async (t) => {
     await tick()
     assert.equal(tty.value, '')
     assert.equal(requests.filter((req) => req.input === 'hello').length, 1)
+  })
+  await t.test('a restarted terminal enables input and updates the reported state and model', async () => {
+    deferred.add('termPoll')
+    await tap('key:8')
+    requests.at(-1).reply({ events: [], exited: true, info: { exitCode: 0 } })
+    await tick()
+    assert.equal(tty.disabled, true)
+    assert.equal(restart.hidden, false)
+    await tap('key:8')
+    deferred.delete('termPoll')
+    requests.at(-1).reply({ events: [], exited: false, info: { state: 'waiting', model: 'test-model' } })
+    await tick()
+    assert.equal(tty.disabled, false)
+    assert.equal(restart.hidden, true)
+    assert.match(termStatus.textContent, /답변 필요.*test-model/)
   })
 
   events.push({ type: 'reset', cols: 50, rows: 10 })

@@ -687,13 +687,19 @@ test('terminal replies carry live output offsets and never become input frames',
 const exe = resolve('dist', process.platform === 'win32' ? 'workyd.exe' : 'workyd')
 test(
   'workyd live terminal receives explicit input and survives detach',
-  { skip: !existsSync(exe), timeout: 20000 },
+  { skip: !existsSync(exe), timeout: 45000 },
   async (t) => {
+    let child
+    t.after(async () => {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return
+      const closed = once(child, 'close')
+      child.kill()
+      await closed
+    })
     const cwd = await repo(t)
     const config = join(cwd, 'private')
     await mkdir(config)
-    const child = spawn(exe, ['-addr', '127.0.0.1:0', '-config-dir', config], { windowsHide: true })
-    t.after(() => child.kill())
+    child = spawn(exe, ['-addr', '127.0.0.1:0', '-config-dir', config], { windowsHide: true })
     const [data] = await once(child.stderr, 'data')
     const addr = String(data).match(/127\.0\.0\.1:\d+/)?.[0]
     assert.ok(addr)

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { connect } from './daemon.mjs'
 import { randomUUID } from 'node:crypto'
 import { decodeFrame, encodeFrame } from '../../../packages/protocol/src/frames.ts'
 
@@ -31,34 +31,13 @@ export class Terminals {
     }
   }
   async open(cwd, sessionId, device) {
-    if (!this.enabled) throw Error('PC에서 WORKY_TOKEN_FILE 설정이 필요합니다.')
-    if (!/^ws:\/\/127\.0\.0\.1:\d+\/v1\/ws$/.test(this.url)) throw Error('workyd는 로컬 주소만 지원합니다.')
-    const token = readFileSync(this.tokenFile, 'utf8').trim()
-    const ws = new WebSocket(this.url)
-    const view = { ws, device, used: Date.now(), events: [], size: 0 }
+    const view = { device, used: Date.now(), events: [], size: 0 }
     const id = randomUUID()
-    ws.binaryType = 'arraybuffer'
-    const pending = new Map()
-    let serial = 0
-    const ask = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = ++serial
-        const t = setTimeout(() => {
-          pending.delete(id)
-          reject(Error('workyd 응답 없음'))
-        }, 8000)
-        pending.set(id, (r) => {
-          clearTimeout(t)
-          if (r.error) reject(Error(r.error.message))
-          else resolve(r.result)
-        })
-        ws.send(JSON.stringify({ id, method, params }))
-      })
     // Only a size owner can answer terminal queries. Keep the existing size
     // and leave an attached desktop in control until it releases ownership.
-    const takeSize = async () => {
+    const takeSize = async (starting = false) => {
       const { status, sizeOwner, cols, rows } = view.info
-      if (status !== 'running' || sizeOwner !== null || view.claiming || view.closed) return
+      if ((!starting && status !== 'running') || sizeOwner !== null || view.claiming || view.closed) return
       view.claiming = true
       try {
         await ask('terminal.resize', { channel: view.channel, cols, rows })
@@ -66,21 +45,22 @@ export class Terminals {
         view.claiming = false
       }
     }
-    ws.onmessage = ({ data }) => {
-      if (typeof data === 'string') {
-        const msg = JSON.parse(data)
-        pending.get(msg.id)?.(msg)
-        pending.delete(msg.id)
+    const notify = (msg) => {
+      if (msg.event) {
         if (view.session && msg.data?.session?.id === view.session) {
-          const previous = view.info.sizeOwner
+          const prev = view.info
           view.info = msg.data.session
-          if (view.info.status === 'exited') view.exited = true
-          if (previous && !view.info.sizeOwner && this.views.has(id))
+          view.exited = view.info.status === 'exited'
+          if ((prev.sizeOwner || prev.status === 'exited') && !view.info.sizeOwner && this.views.has(id))
             takeSize().catch(() => this.close(id))
         }
-        if (msg.event === 'session.closed' && msg.data.sessionId === view.session) view.exited = true
+        if (msg.event === 'session.closed' && msg.data.sessionId === view.session) {
+          view.exited = true
+          view.removed = true
+        }
         return
       }
+      const data = msg
       const frame = decodeFrame(new Uint8Array(data))
       if (!frame) return
       if (frame.type === 'output') view.end = frame.offset + frame.payload.length
@@ -94,21 +74,12 @@ export class Terminals {
         payload: frame.payload ? Buffer.from(frame.payload).toString('base64') : undefined,
       })
     }
+    const { ws, ask } = await connect(this, notify, () => {
+      view.closed = true
+      this.views.delete(id)
+    })
+    view.ws = ws
     try {
-      await new Promise((res, rej) => {
-        ws.onopen = res
-        ws.onerror = () => rej(Error('workyd 연결 실패'))
-      })
-      ws.onclose = () => {
-        view.closed = true
-        this.views.delete(id)
-        for (const cb of pending.values()) cb({ error: { message: '터미널 연결 종료' } })
-      }
-      await ask('hello', {
-        token,
-        protocol: { min: 1, max: 1 },
-        client: { name: 'worky-mobile', version: '0.1.0' },
-      })
       const sessions = (await ask('session.list')).sessions.filter((s) => s.cwd === cwd || s.worktree === cwd)
       if (sessionId === undefined) {
         ws.close()
@@ -127,12 +98,34 @@ export class Terminals {
       view.head = result.head
       await takeSize()
       if (!this.enabled || view.closed) throw Error('터미널 연결이 종료됐어요.')
+      view.restart = async () => {
+        if (view.removed || !view.exited || view.starting) throw Error('종료된 터미널만 다시 실행할 수 있어요.')
+        view.starting = true
+        try {
+          await takeSize(true)
+          if (view.closed || view.removed || !view.exited) throw Error('터미널 상태가 변경됐어요.')
+          const before = view.info
+          const { session } = await ask('session.restart', { sessionId: view.session })
+          if (view.info === before && !view.removed) {
+            view.info = session
+            view.exited = session.status === 'exited'
+          }
+        } finally {
+          view.starting = false
+        }
+      }
       this.views.set(id, view)
       return { id, session: view.info, head: view.head }
     } catch (error) {
       ws.close()
       throw error
     }
+  }
+  async restart(viewId, device) {
+    const view = this.views.get(viewId)
+    if (!view || view.device !== device) throw Error('이 기기에 연결된 터미널이 아닙니다.')
+    await view.restart()
+    return {}
   }
   poll({ viewId, input, replies, detach }, device) {
     const v = this.views.get(viewId)
@@ -158,6 +151,10 @@ export class Terminals {
       v.ws.send(encodeFrame({ type: 'input', channel: v.channel, payload }))
     }
     v.size = 0
-    return { events: v.events.splice(0), exited: v.exited }
+    const { state, model, exitCode, title, name } = v.info || {}
+    return {
+      events: v.events.splice(0), exited: v.exited, removed: v.removed,
+      info: { state, model, exitCode, title, name },
+    }
   }
 }

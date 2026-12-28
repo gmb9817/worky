@@ -4,7 +4,7 @@ import path from 'node:path'
 import { lstat, realpath, readFile, readdir } from 'node:fs/promises'
 
 const run = promisify(execFile)
-async function git(cwd, ...args) {
+export async function git(cwd, ...args) {
   return (
     await run('git', ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotePath=false', ...args], {
       cwd,

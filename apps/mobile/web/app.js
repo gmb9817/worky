@@ -3,6 +3,7 @@ import { api, connected, pair, clear, enterDemo, preview, native, address, route
 import { decodeLink } from './pairing.js'
 import { chooseModel, draftSettings, sendDraft, syncDraft } from './draft.js'
 import * as terminal from './terminal.js'
+import { GitPanel } from './git.js'
 const root = document.querySelector('#wg2-screen')
 const wide = matchMedia('(min-width:800px)')
 const labels = {
@@ -71,6 +72,7 @@ let steps = false,
   polling = false,
   epoch = 0
 const drafts = new Map()
+let gitPanel, lastWatch = '', lastScan = 0, scanning = false
 function draft() {
   if (!drafts.has(id)) drafts.set(id, { text: '', ref: null, photo: '', mode: 'queue', answers: new Map() })
   return drafts.get(id)
@@ -110,7 +112,8 @@ const counts = (list = state.list) => ({
   waiting: list.filter((x) => x.waiting).length,
 })
 const project = (s) => esc(tree(s.cwd).project)
-const branch = (s) => esc(tree(s.cwd).branch)
+const treeLabel = (t) => [t.title, t.branch].filter(Boolean).join(' · ')
+const branch = (s) => esc(treeLabel(tree(s.cwd)))
 const meta = (s) => (project(s) === 'Worky' ? logo : '') + project(s) + ' · ' + icon('branch', 14) + branch(s)
 function model() {
   if (!f) return
@@ -222,7 +225,7 @@ function matching() {
     .filter(
       (s) =>
         (!repo || tree(s.cwd).project === repo) &&
-        [s.name, s.last, tree(s.cwd).project, tree(s.cwd).branch, s.agent]
+        [s.name, s.last, tree(s.cwd).project, treeLabel(tree(s.cwd)), s.agent]
           .join(' ')
           .toLowerCase()
           .includes(query.toLowerCase()),
@@ -316,7 +319,7 @@ function home() {
                       'project:' + i,
                       icon('branch') +
                         '<span class="flex">' +
-                        esc(t.branch) +
+                        esc(treeLabel(t)) +
                         '<span class="meta">' +
                         esc(t.cwd) +
                         '</span></span>' +
@@ -419,7 +422,7 @@ function create() {
     '워크트리<select id="tree"' + (loading ? ' disabled' : '') + '>' +
     (!state.trees[treeIndex] ? '<option value="-1" disabled selected>작업 폴더를 다시 선택하세요</option>' : '') +
     options(
-      state.trees.map((t) => t.project + ' · ' + t.branch),
+      state.trees.map((t) => t.project + ' · ' + treeLabel(t)),
       treeIndex,
     ) +
     '</select></label>' +
@@ -789,6 +792,8 @@ function terminalView() {
     )
   return (
     header('터미널', meta(context), zoom) +
+    '<div class="row termInfo"><span class="flex" id="termStatus"></span>' +
+    '<button type="button" id="termRestart" class="teal" data-do="restart" hidden>다시 실행</button></div>' +
     '<div class="terminal-area"><div id="vt"></div></div><div class="keys">' +
     Object.keys(keys)
       .map((k, i) => btn('key:' + i, k, 'keyInput'))
@@ -854,6 +859,7 @@ function sheet() {
       body =
         row('files', '파일 탐색기', 'folder') +
         row('review', '전체 변경 검토', 'diff') +
+        (state.pty ? row('git', 'Git · 변경 및 브랜치', 'branch') : '') +
         row('new', '같은 브랜치에서 새 대화', 'new') +
         row('star:' + id, prefs.star.includes(id) ? '즐겨찾기 해제' : '즐겨찾기에 추가', 'plus') +
         row('tab:settings', '설정', 'gear')
@@ -889,17 +895,18 @@ function sheet() {
       body =
         (f ? row('log', '에이전트 명령 기록', 'shell') : '') +
         terms
-          .map((t, i) => row('pty:' + i, t.name + (t.status === 'exited' ? ' · 종료' : ''), 'shell'))
+          .map((t, i) => row('pty:' + i, terminal.summary(t), 'shell'))
           .join('') +
         (state.pty
           ? row('pty:new', '이 워크트리에서 새 터미널', 'plus')
           : '<p class="sub">실시간 터미널은 PC에서 workyd를 연결하면 사용할 수 있습니다.</p>')
       break
     case 'project':
-      title = state.trees[treeIndex].branch
+      title = treeLabel(state.trees[treeIndex])
       body =
         row('repo', '프로젝트 대화', 'chat') +
         row('newProject', '이 워크트리에서 새 대화', 'new') +
+        (state.pty ? row('git', 'Git · 변경 및 브랜치', 'branch') : '') +
         row('terminal', '워크트리 터미널', 'shell')
       break
     case 'device':
@@ -935,6 +942,8 @@ function resetConnection() {
   terms = []
   rawLines = []
   drafts.clear()
+  gitPanel = null
+  lastWatch = ''
   state = { list: [], trees: [], revision: -1 }
 }
 // A poll may finish after composition has started. The next poll can return
@@ -956,7 +965,7 @@ function render(focus = '', scroll = 'preserve') {
   const joining = !connected() ? [...root.querySelectorAll('.join input')] : []
   const active = document.activeElement
   const saved =
-    active?.id === 'draft' || active?.id === 'search' || answers.has(active?.id)
+    active?.id === 'draft' || active?.id === 'search' || active?.id === 'commitMessage' || answers.has(active?.id)
       ? [active.id, active.selectionStart, active.selectionEnd]
       : null
   const valid = connected()
@@ -975,6 +984,8 @@ function render(focus = '', scroll = 'preserve') {
       '<div class="empty">' + logo + '<b>대화를 선택하세요</b>' + btn('new', '새 대화', 'teal') + '</div>'
   else if (page === 'new') main = create()
   else if (page === 'files') main = explorer()
+  else if (page === 'git') main = header('Git', esc(tree(gitPanel.cwd).project),
+    action('gitRefresh', 'resume', '새로고침')) + gitPanel.view()
   else if (page === 'review' || page === 'diff') main = review()
   else if (page === 'log' || page === 'pty') main = terminalView()
   else main = chat()
@@ -1047,6 +1058,63 @@ async function refreshChanges() {
   changed = result.files
   return true
 }
+async function refreshGit() {
+  const panel = gitPanel
+  if (page !== 'git' || panel.running || panel.selecting) return
+  panel.failure = ''
+  try {
+    return await panel.refresh()
+  } catch (e) {
+    panel.failure = e.message
+    throw e
+  } finally {
+    if (page === 'git' && gitPanel === panel) renderUpdate()
+  }
+}
+function visibleTree() {
+  if (document.hidden || modal || preview()) return
+  if (page === 'git') return gitPanel.cwd
+  if (['thread', 'review', 'diff'].includes(page)) return f?.cwd
+}
+// Changes on disk need not change the conversation revision. A watch token
+// also changes when the daemon reconnects. Older hosts get a slow fallback.
+async function followChanges(cwd, version) {
+  if (!cwd || scanning || cwd !== visibleTree()) return
+  if (page === 'git' && (gitPanel.running || gitPanel.selecting || !gitPanel.data)) return
+  const token = [page, cwd, version].join('\n')
+  if (version ? token === lastWatch : Date.now() - lastScan < 15000) return
+  const { current, target } = pageContext()
+  scanning = true
+  lastScan = Date.now()
+  try {
+    if (page === 'git') {
+      if (!await refreshGit()) return
+    } else {
+      if (!(await refreshChanges()) || !current()) return
+      if (page === 'diff') {
+        const file = changed.find((x) => x.name === diffPath)
+        if (!file || file.binary) page = 'review'
+        else {
+          const result = await api('diff', { ...target, path: diffPath })
+          if (!current()) return
+          if (patch !== result.text) {
+            patch = result.text
+            picked = -1
+          }
+        }
+      }
+      if (!modal) renderUpdate()
+    }
+    if (current()) lastWatch = token
+  } catch (e) {
+    if (current()) {
+      lastWatch = token
+      error(e)
+    }
+  } finally {
+    scanning = false
+  }
+}
 function report() {
   if (preview()) return
   const { running, waiting } = counts()
@@ -1056,6 +1124,7 @@ async function sync(force = false, trees = false) {
   if (!connected() || (polling && !force)) return
   const req = ++epoch
   const requestedId = id
+  const watch = visibleTree()
   polling = true
   try {
     const data = await api('sync', {
@@ -1063,6 +1132,7 @@ async function sync(force = false, trees = false) {
       instance: state.instance,
       revision: force || offline ? -1 : state.revision,
       refresh: trees,
+      watch,
     })
     if (req !== epoch || requestedId !== id || !connected()) return
     const recovered = offline
@@ -1073,6 +1143,7 @@ async function sync(force = false, trees = false) {
       (data.same || (state.instance === data.instance && state.revision === data.revision))
     ) {
       if (section === 'settings' && !modal) renderUpdate()
+      void followChanges(watch, data.watch)
       if (native?.platform === 'ios') report()
       return
     }
@@ -1083,6 +1154,10 @@ async function sync(force = false, trees = false) {
       if (treeIndex < 0) leave()
     }
     state = data
+    if (page === 'git' && !state.trees.some((t) => t.cwd === gitPanel.cwd)) {
+      leave()
+      page = 'list'
+    }
     f = data.active || null
     if (f) {
       const d = draft()
@@ -1101,13 +1176,13 @@ async function sync(force = false, trees = false) {
     }
     report()
     renderUpdate()
-    if (done || (force && page === 'thread')) {
+    if (page === 'thread' && (force || done)) {
       // Git has its own ordering guard. A long scan must not hold polling,
       // the send button or the first render of a newly opened conversation.
       void refreshChanges().then((updated) => {
         if (updated && !modal && (page === 'thread' || page === 'review')) renderUpdate()
       }).catch(error)
-    }
+    } else void followChanges(watch, data.watch)
   } catch (e) {
     if (req !== epoch || (requestedId !== id && connected())) return
     if (!offline || force) error(e)
@@ -1120,6 +1195,8 @@ async function sync(force = false, trees = false) {
 }
 async function open(key) {
   leave()
+  lastScan = Date.now()
+  lastWatch = ''
   id = key
   f = null
   section = 'list'
@@ -1167,6 +1244,7 @@ function back() {
     query = ''
     search = false
   } else if (page === 'files' && dir) return files(dir.split('/').slice(0, -1).join('/'))
+  else if (page === 'git' && gitPanel.back()) page = 'git'
   else if (page === 'diff') page = 'review'
   else if (page === 'list' && section !== 'list') section = 'list'
   else if (page === 'list' && repo) repo = ''
@@ -1261,7 +1339,7 @@ async function perform(key) {
     n = Number(arg)
   const d = draft()
   if (op === 'back') return back()
-  if (!['write', 'key', 'plus', 'minus'].includes(op)) leave()
+  if (!['write', 'key', 'plus', 'minus', 'restart'].includes(op)) leave()
   switch (op) {
     case 'close':
       break
@@ -1445,6 +1523,53 @@ async function perform(key) {
       await change('answer', { key: arg, value: answers })
       return
     }
+    case 'git': {
+      gitPanel = new GitPanel(pageContext().target.cwd)
+      lastWatch = ''
+      page = 'git'
+      render('', 'top')
+      return refreshGit()
+    }
+    case 'gitRefresh':
+      await refreshGit()
+      return
+    case 'gitTab':
+      gitPanel.seq++
+      gitPanel.tab = arg
+      return render('', 'top')
+    case 'gitFile': {
+      const panel = gitPanel
+      const { current } = pageContext()
+      if (panel.selecting) return
+      panel.selecting = true
+      try {
+        if (await panel.select(n, value) && current() && panel === gitPanel) render('', 'top')
+      } finally {
+        panel.selecting = false
+      }
+      return
+    }
+    case 'gitRun': {
+      const panel = gitPanel
+      const request = panel.prepare(arg, Number(value))
+      if (!request) return
+      const instance = state.instance
+      const active = () => connected() && state.instance === instance
+      const pending = panel.run(request, active)
+      render()
+      try {
+        const message = await pending
+        if (active() && message) toast(message)
+      } catch (e) {
+        if (active()) error(e)
+      } finally {
+        if (active()) {
+          if (page === 'git' && gitPanel === panel) await refreshGit()
+          void sync(true, ['switch', 'pull'].includes(arg))
+        }
+      }
+      return
+    }
     case 'review': {
       const { current } = pageContext()
       if (!(await refreshChanges()) || !current()) return
@@ -1532,6 +1657,8 @@ async function perform(key) {
       break
     case 'pty':
       return showTerminal(arg === 'new' ? 'new' : terms[n].id)
+    case 'restart':
+      return terminal.restart()
     case 'key':
       await terminal.key(Object.values(keys)[n])
       return
@@ -1571,6 +1698,7 @@ root.addEventListener('click', (e) => {
   }
 })
 root.addEventListener('input', (e) => {
+  if (e.target.id === 'commitMessage' && gitPanel) gitPanel.draft = e.target.value
   if (e.target.id?.startsWith('a-')) draft().answers.set(e.target.id, e.target.value)
   if (e.target.id === 'draft') {
     update()

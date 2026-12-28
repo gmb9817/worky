@@ -10,6 +10,7 @@ import { Session } from './session.mjs'
 import { providers } from './providers.mjs'
 import { browse, changes, diff, worktrees } from './files.mjs'
 import { Terminals } from './worky.mjs'
+import { Workspace } from './workspace.mjs'
 
 const staticRoot = fileURLToPath(new URL('../dist/web/', import.meta.url))
 const mime = {
@@ -63,6 +64,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     process.env.WORKY_WS || 'ws://127.0.0.1:7433/v1/ws',
     process.env.WORKY_TOKEN_FILE,
   )
+  const workspace = new Workspace(term, () => { revision++ })
   function counts() {
     const all = [...sessions.values()].filter((s) => valid(s.cwd))
     return {
@@ -76,6 +78,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       case 'status':
         return counts()
       case 'sync': {
+        workspace.metadata(b.refresh)
         if (b.refresh) {
           trees = await worktrees(roots)
           restore()
@@ -83,12 +86,14 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
         }
         const active = sessions.get(b.id)
         const routes = options.routes?.()
-        if (b.revision === revision && b.instance === instance) return { same: true, routes }
+        const watch = valid(b.watch) ? workspace.watch(b.watch) : null
+        if (b.revision === revision && b.instance === instance) return { same: true, routes, watch }
         return {
           instance,
           routes,
           host: hostname(),
-          trees,
+          trees: workspace.describe(trees),
+          watch,
           pty: term.enabled,
           revision,
           list: [...sessions.values()].filter((x) => valid(x.cwd)).map((x) => x.view(false)),
@@ -110,11 +115,21 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       }
       case 'termPoll':
         return term.poll(b, device)
+      case 'termRestart':
+        return term.restart(b.viewId, device)
+      case 'gitResult':
+        return workspace.result(b.job, device)
     }
     const s = sessions.get(b.id)
     const cwd = s?.cwd ?? b.cwd
     if (!valid(cwd)) throw Error('등록되지 않은 작업 폴더입니다.')
     switch (b.op) {
+      case 'gitStatus':
+        return workspace.overview(cwd)
+      case 'gitPatch':
+        return workspace.patch(cwd, b, await workspace.status(cwd))
+      case 'gitAction':
+        return workspace.start(cwd, b, device)
       case 'files':
         return browse(cwd, b.path || '')
       case 'changes':
@@ -220,6 +235,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     closed = true
     devices.cancel()
     term.dispose()
+    workspace.dispose()
     // Record interrupted work before removing the in-memory queue.
     if (timer) persist()
     for (const s of sessions.values()) {

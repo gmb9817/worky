@@ -49,9 +49,42 @@ function queryReplies(screen, offsets, head, send) {
     if (answering && offset > head) replies.push({ offset, data })
   })
 }
+export function summary(session) {
+  const status = session.removed ? '닫힘' : session.status === 'exited'
+    ? '종료' + (session.exitCode == null ? '' : ' · ' + session.exitCode)
+    : ({ working: '작업 중', waiting: '답변 필요', done: '완료' })[session.state] || '실행 중'
+  return [session.title || session.name, status, session.model].filter(Boolean).join(' · ')
+}
+export async function restart() {
+  const current = view
+  if (!current?.exited || current.starting || current.removed) return
+  if (!confirm('PC에서 이 터미널의 이전 명령을 다시 실행할까요?')) return
+  current.starting = true
+  try {
+    await api('termRestart', { viewId: current.id })
+    if (view === current) await handle()
+  } finally {
+    current.starting = false
+  }
+}
+function updateStatus(result, response) {
+  result.exited = !!response.exited
+  result.removed = !!response.removed
+  const status = document.querySelector('#termStatus')
+  if (!status) return
+  status.textContent = summary({ ...result.session, ...response.info, removed: result.removed,
+    status: result.exited ? 'exited' : 'running' })
+  const restart = document.querySelector('#termRestart')
+  if (restart) {
+    restart.hidden = !result.exited || result.removed
+    restart.disabled = !!result.starting
+  }
+  document.querySelectorAll?.('.keyInput').forEach((el) => (el.disabled = result.exited))
+}
 export function start(result, onError) {
   dispose()
   view = result
+  updateStatus(result, { exited: result.session.status === 'exited' })
   const epoch = generation
   term = new window.Terminal({
     cols: result.session.cols,
@@ -86,7 +119,7 @@ export function start(result, onError) {
             term.write(bytes, () => offsets.shift())
           }
         }
-        if (r.exited) document.querySelectorAll('.keyInput').forEach((el) => (el.disabled = true))
+        updateStatus(result, r)
       })
       .catch((e) => {
         if (epoch === generation) {

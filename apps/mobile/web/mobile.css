@@ -278,6 +278,57 @@ html #wg2-device {
   border-radius: 7px;
   border: 1px solid var(--dim);
 }
+#wg2-screen .gitHead,
+#wg2-screen .termInfo {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+#wg2-screen .gitHead b {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  margin-bottom: 3px;
+}
+#wg2-screen .gitRef {
+  gap: 10px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+#wg2-screen .gitRef small {
+  color: var(--accent);
+  font: 12px var(--mono);
+}
+#wg2-screen .gitOps {
+  gap: 6px;
+  padding-block: 9px;
+}
+#wg2-screen .gitOps button {
+  min-height: 42px;
+  background: var(--tint);
+  border-radius: 10px;
+  padding: 0 12px;
+}
+#wg2-screen .gitView .gitOps button {
+  flex: 1;
+}
+#wg2-screen #commitMessage {
+  min-width: 0;
+  margin: 0;
+}
+#wg2-screen .gitPatch {
+  font: 12px/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-bottom: 18px;
+}
+#wg2-screen #termRestart[hidden] {
+  display: none;
+}
 #wg2-screen .terminal-area {
   background: #101215;
   overflow: auto;
