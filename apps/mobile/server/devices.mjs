@@ -45,13 +45,13 @@ export function devices(file) {
     valid,
     register(code, model) {
       if (!valid(code)) throw Error('연결 링크가 만료됐어요.')
-      offer = undefined
       const key = randomBytes(32).toString('hex')
       const name = String(model || 'Worky Mobile')
         .trim()
         .slice(0, 60)
       const next = [...entries, { id: randomUUID(), name, hash: digest(key), created: Date.now() }]
       save(file, next)
+      offer = undefined
       entries = next
       return key
     },

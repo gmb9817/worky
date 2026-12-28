@@ -1,7 +1,7 @@
 import { agent, action, button as btn, esc, icon, logo, names } from './icons.js'
 import { api, connected, pair, clear, enterDemo, preview, native, address, route } from './api.js'
 import { decodeLink } from './pairing.js'
-import { chooseModel, draftSettings, sendDraft } from './draft.js'
+import { chooseModel, draftSettings, sendDraft, syncDraft } from './draft.js'
 import * as terminal from './terminal.js'
 const root = document.querySelector('#wg2-screen')
 const wide = matchMedia('(min-width:800px)')
@@ -23,16 +23,21 @@ const decisions = {
 }
 const agents = ['codex', 'claude', 'gemini', 'agy']
 const themes = ['graphite', 'neutral', 'charcoal', 'light']
-const read = (key, fallback) => JSON.parse(localStorage.getItem('wg:' + key) || 'null') ?? fallback
-const save = (key, value) => localStorage.setItem('wg:' + key, JSON.stringify(value))
-const prefs = read('prefs', {
-  theme: 'graphite',
-  group: false,
-  agent: 'codex',
-  notify: false,
-  star: [],
-  seen: {},
-})
+function preferences() {
+  let saved
+  try {
+    saved = JSON.parse(localStorage.getItem('wg:prefs'))
+  } catch {}
+  return {
+    theme: themes.includes(saved?.theme) ? saved.theme : 'graphite',
+    group: saved?.group === true,
+    agent: agents.includes(saved?.agent) ? saved.agent : 'codex',
+    notify: saved?.notify === true,
+    star: Array.isArray(saved?.star) ? saved.star : [],
+    seen: saved?.seen && typeof saved.seen === 'object' && !Array.isArray(saved.seen) ? saved.seen : {},
+  }
+}
+const prefs = preferences()
 let state = { list: [], trees: [], revision: -1 },
   f = null,
   id = '',
@@ -58,7 +63,6 @@ let steps = false,
   loading = false,
   ime = false,
   pendingRender = false,
-  sending = false,
   liveTerminal = false,
   navigation = 0,
   changesRequest = 0,
@@ -68,11 +72,15 @@ let steps = false,
   epoch = 0
 const drafts = new Map()
 function draft() {
-  if (!drafts.has(id)) drafts.set(id, { text: '', ref: null, photo: '', mode: 'queue' })
+  if (!drafts.has(id)) drafts.set(id, { text: '', ref: null, photo: '', mode: 'queue', answers: new Map() })
   return drafts.get(id)
 }
 function setting() {
-  save('prefs', prefs)
+  try {
+    localStorage.setItem('wg:prefs', JSON.stringify(prefs))
+  } catch {
+    // Quota and privacy settings should not interrupt synchronization.
+  }
   document.documentElement.dataset.theme = prefs.theme
   if (native?.platform === 'ios') native.theme(prefs.theme)
 }
@@ -97,9 +105,9 @@ const tag = (s) =>
       : !s.ready
         ? '<span class="tag">' + icon('resume', 14) + '재개</span>'
         : ''
-const counts = () => ({
-  running: state.list.filter((x) => x.busy).length,
-  waiting: state.list.filter((x) => x.waiting).length,
+const counts = (list = state.list) => ({
+  running: list.filter((x) => x.busy).length,
+  waiting: list.filter((x) => x.waiting).length,
 })
 const project = (s) => esc(tree(s.cwd).project)
 const branch = (s) => esc(tree(s.cwd).branch)
@@ -108,17 +116,6 @@ function model() {
   if (!f) return
   const selected = draftSettings(draft(), f).model
   return f.models.find((m) => m.id === selected)
-}
-function choice(s) {
-  if (!s) return
-  const d = draft()
-  if (!s.busy || !s.steer) d.mode = 'queue'
-  if (!s.models.some((m) => m.id === d.model && (!d.effort || m.efforts.includes(d.effort)))) {
-    d.model = s.model
-    d.effort = s.effort || ''
-  } else if (d.model === s.model && !d.effort && s.effort) {
-    d.effort = s.effort
-  }
 }
 function brand() {
   return '<img width="100" alt="Worky" src="logo' + (prefs.theme === 'light' ? '' : '-dark') + '.png">'
@@ -220,7 +217,7 @@ function tabbar() {
     '</nav>'
   )
 }
-function sorted() {
+function matching() {
   return state.list
     .filter(
       (s) =>
@@ -228,9 +225,12 @@ function sorted() {
         [s.name, s.last, tree(s.cwd).project, tree(s.cwd).branch, s.agent]
           .join(' ')
           .toLowerCase()
-          .includes(query.toLowerCase()) &&
-        (filter === '전체' || (filter === '답변 필요' ? s.waiting : s.busy)),
+          .includes(query.toLowerCase()),
     )
+}
+function sorted() {
+  return matching()
+    .filter((s) => filter === '전체' || (filter === '답변 필요' ? s.waiting : s.busy))
     .sort((a, b) => b.updated - a.updated)
 }
 function rows() {
@@ -366,7 +366,6 @@ function home() {
       tabbar()
     )
   }
-  const total = counts()
   return (
     (repo ? header(repo, '', action('new', 'new', '새 대화'), 'all') : bar) +
     (search
@@ -379,20 +378,27 @@ function home() {
         '</div>'
       : '') +
     '<div class="filters">' +
-    ['전체', '답변 필요', '진행 중']
-      .map((s, i) =>
-        btn(
-          'filter:' + s,
-          s + ' ' + [state.list.length, total.waiting, total.running][i],
-          filter === s ? 'active' : '',
-        ),
-      )
-      .join('') +
-    action('group', 'folder', '프로젝트 그룹 전환') +
+    filters() +
     '</div><div class="pane" id="rows">' +
     rows() +
     '</div>' +
     tabbar()
+  )
+}
+function filters() {
+  const list = matching()
+  const total = counts(list)
+  return (
+    ['전체', '답변 필요', '진행 중']
+      .map((s, i) =>
+        btn(
+          'filter:' + s,
+          s + ' ' + [list.length, total.waiting, total.running][i],
+          filter === s ? 'active' : '',
+        ),
+      )
+      .join('') +
+    action('group', 'folder', '프로젝트 그룹 전환')
   )
 }
 function create() {
@@ -438,7 +444,9 @@ function stats(files) {
   )
 }
 function changes(all) {
-  if (!changed.length) return all ? '<div class="empty">변경 파일이 없어요.</div>' : ''
+  if (!changed.length) return all
+    ? '<div class="empty">변경 파일이 없어요.' + btn('refresh', '새로고침', 'teal') + '</div>'
+    : ''
   return (
     '<div class="patch">' +
     btn(
@@ -461,8 +469,8 @@ function changes(all) {
             esc(all ? x.name : x.name.split('/').pop()) +
             '</span>' +
             (x.binary ? '바이너리' : x.new ? '<span class="add">신규</span>' : stats([x])) +
-            icon('next', 14),
-          'full',
+            (x.binary ? '' : icon('next', 14)),
+          'full', '', !!x.binary,
         ),
       )
       .join('') +
@@ -509,6 +517,9 @@ function queuedRequests() {
     )
     .join('')
 }
+function sendDisabled(d, selected) {
+  return d.sending || ime || offline || d.choosing || !selected || (d.photo && !selected.image) || !d.text.trim()
+}
 function composer() {
   if (!f.ready)
     return (
@@ -527,6 +538,7 @@ function composer() {
     m = model()
   const { effort } = draftSettings(d, f)
   const queue = f.busy && d.mode === 'queue'
+  const modelLabel = d.choosing ? '모델 변경 중…' : m?.label || m?.id || '모델 다시 선택'
   return (
     '<div class="dock">' +
     (f.busy
@@ -553,7 +565,9 @@ function composer() {
     (d.photo
       ? '<div class="attach row"><img class="picture" alt="첨부 사진" src="' +
         esc(d.photo) +
-        '"><span class="flex">사진 1장</span>' +
+        '"><span class="flex">' +
+        (m && !m.image ? '사진을 지원하는 모델을 선택하거나 사진을 삭제하세요.' : '사진 1장') +
+        '</span>' +
         action('unphoto', 'x', '사진 삭제') +
         '</div>'
       : '') +
@@ -574,10 +588,10 @@ function composer() {
     action('attach', 'plus', '사진, 파일, 명령어') +
     btn(
       'model',
-      '<span>' + esc(m?.label || f.agent) + '</span>' + icon('down', 13),
+      '<span>' + esc(modelLabel) + '</span>' + icon('down', 13),
       'compact flex',
       '모델 선택',
-      f.busy && !queue,
+      d.choosing || (f.busy && !queue),
     ) +
     btn(
       'effort',
@@ -586,7 +600,7 @@ function composer() {
         : '모델 기본값',
       'compact level',
       '생각 수준 선택',
-      !m?.efforts.length || (f.busy && !queue),
+      d.choosing || !m?.efforts.length || (f.busy && !queue),
     ) +
     action('voice', 'mic', '음성 입력') +
     btn(
@@ -594,7 +608,7 @@ function composer() {
       '<span>' + icon(queue ? 'sendlater' : 'up', 22) + '</span>',
       'sq send',
       queue ? '다음 요청 예약' : '메시지 보내기',
-      sending || offline || !d.text.trim(),
+      sendDisabled(d, m),
     ) +
     '</div></div></div>'
   )
@@ -733,8 +747,12 @@ function review() {
       )
     })
     .join('')
+  const title = header(diffPath.split('/').pop(), branch(f))
+  if (!rawLines.length)
+    return title + '<div class="pane"><div class="empty">변경된 텍스트 줄이 없어요.</div><pre>' +
+      esc(patch || '빈 파일') + '</pre></div>'
   return (
-    header(diffPath.split('/').pop(), branch(f)) +
+    title +
     '<div class="pane source">' +
     lines +
     '</div><div class="dock">' +
@@ -934,7 +952,8 @@ function render(focus = '', end = false) {
   const offset = pane?.scrollTop || 0
   const bottom = pane && pane.scrollHeight - pane.clientHeight - offset < 32
   const sideOffset = root.querySelector('#rows')?.scrollTop || 0
-  const answers = new Map([...root.querySelectorAll('.approval input')].map((el) => [el.id, el.value]))
+  const answers = draft().answers
+  const joining = !connected() ? [...root.querySelectorAll('.join input')] : []
   const active = document.activeElement
   const saved =
     active?.id === 'draft' || active?.id === 'search' || answers.has(active?.id)
@@ -967,6 +986,13 @@ function render(focus = '', end = false) {
     '</div>' +
     (modal && valid ? sheet() : '')
   if (modal) root.querySelectorAll('.column').forEach((el) => (el.inert = true))
+  for (const prev of joining) {
+    const input = root.querySelector('#' + prev.id)
+    if (input) {
+      input.value = prev.value
+      input.disabled = loading
+    }
+  }
   for (const el of root.querySelectorAll('.approval input')) el.value = answers.get(el.id) || ''
   const input = root.querySelector('#draft')
   if (input) grow(input)
@@ -992,9 +1018,10 @@ function grow(el) {
 function update() {
   const el = root.querySelector('#draft')
   if (!el) return
-  draft().text = el.value
+  const d = draft()
+  d.text = el.value
   grow(el)
-  root.querySelector('[data-do="send"]').disabled = sending || ime || offline || !el.value.trim()
+  root.querySelector('[data-do="send"]').disabled = sendDisabled(d, model())
 }
 // Object identity changes on every sync. Compare the route and the actual
 // workspace, including a generation for navigating away and back to the same ID.
@@ -1011,7 +1038,9 @@ async function refreshChanges() {
   if (!id || !f) return false
   const request = ++changesRequest
   const { target } = pageContext()
-  const result = await api('changes', target)
+  const result = await api('changes', target).catch((e) => {
+    if (request === changesRequest && target.id === id && target.cwd === f?.cwd) throw e
+  })
   if (request !== changesRequest || target.id !== id || target.cwd !== f?.cwd) return false
   changed = result.files
   return true
@@ -1053,7 +1082,12 @@ async function sync(force = false, trees = false) {
     }
     state = data
     f = data.active || null
-    choice(f)
+    if (f) {
+      const d = draft()
+      syncDraft(d, f)
+      const fields = new Set(f.pending.flatMap((r) => r.questions?.map((_, i) => 'a-' + r.key + '-' + i) || []))
+      for (const field of d.answers.keys()) if (!fields.has(field)) d.answers.delete(field)
+    }
     if (id && !f) {
       leave()
       id = ''
@@ -1064,10 +1098,13 @@ async function sync(force = false, trees = false) {
       setting()
     }
     report()
-    // Publish the new turn before waiting on potentially slow Git operations.
     renderUpdate()
     if (done || (force && page === 'thread')) {
-      if ((await refreshChanges().catch(error)) && req === epoch && !modal) renderUpdate()
+      // Git has its own ordering guard. A long scan must not hold polling,
+      // the send button or the first render of a newly opened conversation.
+      void refreshChanges().then((updated) => {
+        if (updated && !modal && (page === 'thread' || page === 'review')) renderUpdate()
+      }).catch(error)
     }
   } catch (e) {
     if (req !== epoch || (requestedId !== id && connected())) return
@@ -1094,16 +1131,13 @@ async function open(key) {
 }
 async function change(op, extra = {}) {
   const before = id
-  const result = await api(op, { id, ...extra }).catch((e) => {
+  await api(op, { id, ...extra }).catch((e) => {
     if ((op === 'stop' || op === 'cancel') && before === id) void sync(true)
     throw e
   })
-  if (before === id) {
-    f = result
-    choice(f)
-  }
+  // An action response can be older than a poll that already updated the
+  // composer. Only a fresh, ordered sync may replace the active session.
   await sync(true)
-  return result
 }
 function leave() {
   navigation++
@@ -1154,9 +1188,14 @@ async function files(name) {
   root.querySelector('.main .pane').scrollTop = 0
 }
 async function send() {
-  if (!f || ime || sending || offline) return
-  const d = draft(),
-    text = d.text.trim()
+  if (!f || ime || offline) return
+  const d = draft()
+  if (d.sending || d.choosing) return
+  if (pendingRender) {
+    renderUpdate()
+    throw Error('작업 상태가 바뀌었어요. 현재 설정을 확인하고 다시 전송하세요.')
+  }
+  const text = d.text.trim()
   if (!text) return
   const cmd = shortcuts.find((x) => x[0] === text)
   if (cmd) {
@@ -1165,19 +1204,23 @@ async function send() {
     return
   }
   const previous = id
-  const steering = d.mode === 'steer'
-  sending = true
+  const selected = model()
+  if (!selected) throw Error('사용할 모델을 다시 선택하세요.')
+  if (d.photo && !selected.image) throw Error('사진을 지원하는 모델을 선택하거나 사진을 삭제하세요.')
+  const current = () => id === previous && drafts.get(id) === d
+  d.sending = true
   update()
   try {
-    const result = await sendDraft(d, f, (payload) => api('send', { id, ...payload }))
-    if (id === previous) f = result
+    await sendDraft(d, f, (payload) => api('send', { id, ...payload }))
+    if (!current()) return
+    renderUpdate(true)
     await sync(true)
   } catch (e) {
-    if (steering && id === previous) void sync(true)
+    if (current()) void sync(true)
     throw e
   } finally {
-    sending = false
-    renderUpdate(true)
+    delete d.sending
+    if (current()) renderUpdate(true)
   }
 }
 
@@ -1343,15 +1386,31 @@ async function perform(key) {
       break
     case 'model':
     case 'effort':
+      if (d.choosing) throw Error('모델 변경이 진행 중입니다.')
       if (f.busy && d.mode === 'steer') throw Error('모델과 생각 수준은 작업 후 전송에서 선택하세요.')
       modal = op
       break
     case 'level':
       d.effort = decodeURIComponent(arg)
       break
-    case 'choose':
-      await chooseModel(d, f, f.models[n], preview() ? null : (model) => change('choose', { model }))
-      break
+    case 'choose': {
+      const before = id
+      let remote = false
+      const select = (model) => {
+        remote = true
+        renderUpdate()
+        return api('choose', { id: before, model })
+      }
+      try {
+        await chooseModel(d, f, f.models[n], preview() ? null : select)
+      } finally {
+        if (before === id && drafts.get(id) === d) {
+          renderUpdate()
+          if (remote) void sync(true)
+        }
+      }
+      return
+    }
     case 'steps':
       steps = !steps
       break
@@ -1475,10 +1534,16 @@ async function perform(key) {
       return
     case 'write': {
       const el = root.querySelector('#tty')
+      if (el.readOnly || !el.value) return
       if (/[\x00-\x1f\x7f]/.test(el.value)) throw Error('제어 문자는 특수키로 보내세요.')
       const sent = el.value
-      await terminal.key(sent)
-      if (el.value === sent) el.value = ''
+      el.readOnly = true
+      try {
+        await terminal.key(sent)
+        if (el.value === sent) el.value = ''
+      } finally {
+        el.readOnly = false
+      }
       return
     }
     case 'plus':
@@ -1503,6 +1568,7 @@ root.addEventListener('click', (e) => {
   }
 })
 root.addEventListener('input', (e) => {
+  if (e.target.id?.startsWith('a-')) draft().answers.set(e.target.id, e.target.value)
   if (e.target.id === 'draft') {
     update()
     if (!ime && draft().text === '/') {
@@ -1512,6 +1578,7 @@ root.addEventListener('input', (e) => {
   }
   if (e.target.id === 'search') {
     query = e.target.value
+    root.querySelector('.filters').innerHTML = filters()
     root.querySelector('#rows').innerHTML = rows()
   }
 })
@@ -1574,7 +1641,7 @@ window.workyDisconnected = () => {
   toast('PC에서 등록이 해제됐어요. 다시 연결하세요.')
 }
 window.workyResume = () => {
-  if (!preview() && !loading && !sending) sync(true)
+  if (!preview() && !loading && !drafts.get(id)?.sending) sync(true)
 }
 window.workyBack = () => {
   const used = back()
@@ -1596,5 +1663,5 @@ setting()
 render()
 sync(true)
 setInterval(() => {
-  if (!document.hidden && connected() && !loading && !sending && !ime && !modal) sync()
+  if (!document.hidden && connected() && !loading && !drafts.get(id)?.sending && !ime && !modal) sync()
 }, 1800)

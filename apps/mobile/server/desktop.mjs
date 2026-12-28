@@ -45,7 +45,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
   const file = join(dir, 'settings.json')
   const registry = devices(join(dir, 'devices.json'))
   let settings = read(file, { enabled: false, roots: [], relay: '' })
-  let server, tunnel, pin, offer, startupError, revoke = registry.revoke
+  let server, tunnel, pin, offer, startupError, saveError, revoke = registry.revoke
   function status() {
     return {
       enabled: !!server,
@@ -55,7 +55,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
       host: hostname(),
       lan: addresses(),
       devices: registry.list(),
-      error: startupError,
+      error: startupError || saveError,
       offer: registry.expires > Date.now() ? offer : null,
     }
   }
@@ -82,6 +82,7 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
     const host = await bridge(settings.roots, dir, {
       tls,
       devices: registry,
+      onSaveError: (message) => { saveError = message },
       routes: () => ({ l: addresses(), r: settings.relay }),
     })
     host.server.prependListener('connection', (socket) => {
@@ -89,8 +90,14 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
       if (ip !== '127.0.0.1' && !localIP.test(ip)) socket.destroy()
     })
     host.server.maxConnections = 64
-    host.server.listen(port, bind)
-    await once(host.server, 'listening')
+    try {
+      host.server.listen(port, bind)
+      await once(host.server, 'listening')
+    } catch (error) {
+      // bridge() owns a terminal sweep timer even before the first connection.
+      host.server.close()
+      throw error
+    }
     server = host.server
     revoke = host.revoke
     setRelay()
@@ -138,8 +145,9 @@ export function controller(dir, port = 7464, bind = '0.0.0.0', addresses = lan) 
             !/^[0-9a-f]{64}$/.test(secret))
         )
           throw Error('Relay 도메인과 64자리 등록 키를 확인하세요.')
-        settings = { ...settings, relay, secret: relay ? secret : '' }
-        save(file, settings)
+        const next = { ...settings, relay, secret: relay ? secret : '' }
+        save(file, next)
+        settings = next
         if (server) setRelay()
         break
       case 'issue': {

@@ -14,6 +14,7 @@ export class Session {
         steps: [],
         pending: [],
         queue: [],
+        accepted: [],
         busy: false,
         models: [],
         version: 0,
@@ -21,7 +22,14 @@ export class Session {
       data,
     )
     this.listeners = new Map()
+    this.submissions = new Map()
     this.change = change
+    if (data?.interrupted) {
+      const count = data.interrupted.queued
+      const text = 'PC 연결이 종료되어 마지막 작업의 완료 여부를 확인할 수 없어요.' +
+        (count ? ' 대기 중이던 예약 ' + count + '건은 자동 실행되지 않아요.' : '')
+      this.messages = [...this.messages, { text }]
+    }
   }
   snapshot() {
     const { id, name, updated, agent, cwd, remote, messages, steps, model, effort } = this
@@ -32,6 +40,8 @@ export class Session {
       agent,
       cwd,
       remote,
+      accepted: this.accepted.slice(),
+      ...(this.busy ? { interrupted: { queued: this.queue.length } } : {}),
       model,
       effort,
       messages: messages.slice(-200),
@@ -60,6 +70,7 @@ export class Session {
             models,
             pending,
             runId: this.runId,
+            accepted: this.accepted.slice(),
             queue: this.queue.map(({ id, text, effort }) => ({ id, text, effort })),
             steer: !!this.driver?.steer,
           }
@@ -121,10 +132,30 @@ export class Session {
       throw Error('실행 중인 작업이 바뀌었어요. 현재 작업을 확인한 뒤 다시 시도하세요.')
   }
   async send(input) {
+    const { requestId } = input
+    if (requestId === undefined) return this.submit(input)
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{32}$/.test(requestId))
+      throw Error('잘못된 전송 ID입니다.')
+    // A lost response can turn a retry of "start" into "queue". Check the
+    // original submission before interpreting the new state of the session.
+    if (this.accepted.includes(requestId)) return
+    if (this.submissions.has(requestId)) return this.submissions.get(requestId)
+    const pending = this.submit(input)
+    this.submissions.set(requestId, pending)
+    try {
+      await pending
+      this.accepted.push(requestId)
+      if (this.accepted.length > 64) this.accepted.shift()
+      this.touch()
+    } finally {
+      this.submissions.delete(requestId)
+    }
+  }
+  async submit(input) {
     if (!this.driver) throw Error('연결을 먼저 복구하세요.')
     if (this.choosing) throw Error('모델 변경이 끝난 뒤 전송하세요.')
     const { model, effort, text, photo, mode } = input
-    if (mode === 'steer') this.checkRun(input.runId)
+    if (mode === 'steer' || mode === 'queue') this.checkRun(input.runId)
     const m = { model, effort, text, photo, id: randomUUID() }
     this.validate(m)
     if (this.busy) {
@@ -160,7 +191,8 @@ export class Session {
       // ACP only advertises the current model's thought levels. Reserve this
       // turn before switching models so no other send can pass it in the queue.
       if (driver.selectModel) await driver.selectModel(m.model)
-      if (this.starting !== m.id || driver !== this.driver) return
+      if (this.starting !== m.id || driver !== this.driver)
+        throw Error('작업을 시작하기 전에 연결이 종료됐어요. 연결 상태를 확인하세요.')
       // For a previously inactive ACP model there was no level to pick at
       // queue time. The model switch has now published the actual selection.
       if (driver.selectModel && !m.effort) m.effort = this.effort || ''
@@ -172,7 +204,7 @@ export class Session {
       await driver.start(m)
     } catch (err) {
       if (this.starting === m.id)
-        this.finish(queued ? '예약 요청을 시작하지 못했어요. ' + err.message : err.message)
+        this.finish((queued ? '예약 요청을 시작하지 못했어요. ' : '') + (err?.message || '작업 시작 실패'))
       if (!queued) throw err
     } finally {
       if (this.starting === m.id) this.starting = false
@@ -182,22 +214,26 @@ export class Session {
     const text = (m.photo ? '[사진] ' : '') + m.text
     if (!this.messages.length) this.name = m.text.split('\n')[0].slice(0, 40)
     const entry = { mine: true, text, effort: m.effort, model: m.model }
-    this.messages.push(entry)
+    this.append(entry)
     this.touch()
     return entry
+  }
+  append(entry) {
+    this.messages.push(entry)
+    if (this.messages.length > 200) this.messages.splice(0, this.messages.length - 200)
   }
   delta(text, id) {
     // A steering message can arrive between chunks of one Codex item.
     // ACP chunks have no item ID and only continue the adjacent reply.
     const item = id ? this.messages.findLast((m) => m.id === id) : this.messages.at(-1)
-    if (!item || item.mine || item.id !== id) this.messages.push({ id, text })
+    if (!item || item.mine || item.id !== id) this.append({ id, text })
     else item.text += text
     this.touch()
   }
   reply(text, id) {
     const old = id && this.messages.findLast((m) => m.id === id)
     if (old) old.text = text
-    else this.messages.push({ text, id })
+    else this.append({ text, id })
     this.touch()
   }
   step(id, title, status, output) {
@@ -209,6 +245,11 @@ export class Session {
     if (title) entry.title = title.slice(0, 4000)
     if (status) entry.status = status
     if (output) entry.output = output.slice(-6000)
+    // Preserve active tool metadata for later permission requests.
+    if (this.steps.length > 100) {
+      const old = this.steps.findIndex((s) => ['completed', 'failed', 'cancelled', 'declined'].includes(s.status))
+      if (old >= 0 && old < this.steps.length - 100) this.steps.splice(old, 1)
+    }
     this.touch()
   }
   request(info, resolve) {
@@ -261,6 +302,7 @@ export class Session {
     this.starting = false
     this.pending = []
     this.listeners.clear()
+    this.steps = this.steps.slice(-100)
     if (error || this.stopping) {
       this.reply((error || '작업 중지') + (this.queue.length ? ' · 예약된 요청도 취소됐어요.' : ''))
       this.queue = []
@@ -271,7 +313,7 @@ export class Session {
   }
   exit(err) {
     this.driver = null
-    this.finish(err.message)
+    this.finish(err?.message || '에이전트 연결 종료')
     this.touch()
   }
 }

@@ -83,19 +83,27 @@ function update(f) {
   f.version++
   f.updated = Date.now()
 }
+const timers = new Map()
+function finish(f, text) {
+  clearTimeout(timers.get(f))
+  timers.delete(f)
+  f.busy = false
+  f.messages.push({ text })
+  if (f.queue.length) simulate(f, f.queue.shift())
+  update(f)
+}
+function schedule(f) {
+  if (timers.has(f) || f.pending.length) return
+  timers.set(f, setTimeout(() => {
+    finish(f, '미리보기에서 요청을 확인했어요. 실제 작업은 PC 연결 후 실행됩니다.')
+  }, 6000))
+}
 function simulate(f, m) {
   f.busy = true
   f.model = m.model
   f.effort = m.effort
   f.messages.push({ mine: true, text: (m.photo ? '[사진] ' : '') + m.text })
-  clearTimeout(f.timer)
-  f.timer = setTimeout(() => {
-    f.busy = false
-    f.messages.push({ text: '미리보기에서 요청을 확인했어요. 실제 작업은 PC 연결 후 실행됩니다.' })
-    if (f.queue.length) simulate(f, f.queue.shift())
-    update(f)
-  }, 6000)
-  update(f)
+  schedule(f)
 }
 export async function demo(b) {
   const f = list.find((x) => x.id === b.id)
@@ -148,7 +156,11 @@ export async function demo(b) {
       }
     case 'send':
       if (!f.messages.length) f.name = b.text.slice(0, 26)
-      if (b.mode === 'queue') f.queue.push({ ...b, id: 'q' + revision })
+      if (b.mode === 'queue' && f.busy) {
+        if (f.queue.length >= 8) throw Error('예약은 8건까지 가능합니다.')
+        f.queue.push({ ...b, id: 'q' + revision })
+        schedule(f)
+      }
       else simulate(f, b)
       break
     case 'cancel':
@@ -156,11 +168,11 @@ export async function demo(b) {
       break
     case 'answer':
       f.pending = []
-      f.busy = false
-      f.messages.push({ text: b.value === 'accept' ? '테스트를 승인했어요.' : '실행을 거절했어요.' })
-      break
+      finish(f, b.value === 'accept' ? '테스트를 승인했어요.' : '실행을 거절했어요.')
+      return structuredClone(f)
     case 'stop':
-      clearTimeout(f.timer)
+      clearTimeout(timers.get(f))
+      timers.delete(f)
       f.queue = []
       f.pending = []
       f.busy = false

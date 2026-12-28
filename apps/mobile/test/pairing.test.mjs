@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import https from 'node:https'
@@ -78,6 +78,39 @@ test('offers expire, cancel and rotate, malformed links fail', () => {
     assert.throws(() => decodeLink(value))
 })
 
+test('pairing rejects malformed field types and impossible IPv4 addresses', () => {
+  const good = { p: '1'.repeat(64), c: '2'.repeat(32), r: '', l: ['10.0.0.1'] }
+  for (const invalid of [{ p: [good.p] }, { c: [good.c] }, { l: ['999.0.0.1'] }]) {
+    const link = Buffer.from(JSON.stringify({ ...good, ...invalid })).toString('base64url')
+    assert.throws(() => decodeLink('worky://pair#' + link), /연결 링크/)
+  }
+})
+test('failed writes keep the previous relay and leave an unregistered offer usable', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'worky-settings-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const host = controller(dir)
+  mkdirSync(join(dir, 'settings.json.tmp'))
+  await assert.rejects(host.command({ op: 'relay', relay: 'relay.example.org', secret: 'a'.repeat(64) }))
+  assert.equal((await host.command({ op: 'status' })).relay, '')
+  const file = join(dir, 'devices.json')
+  const store = devices(file)
+  const code = store.issue()
+  mkdirSync(file + '.tmp')
+  assert.throws(() => store.register(code))
+  assert.equal(store.valid(code), true)
+  rmSync(file + '.tmp', { recursive: true })
+  assert.ok(store.identify(store.register(code)))
+  assert.throws(() => store.register(code))
+})
+test('failed listen releases the terminal sweep timer', async (t) => {
+  const { dir, port } = await pc(t)
+  const second = controller(dir, port, loop)
+  t.after(() => second.stop())
+  const clear = t.mock.method(globalThis, 'clearInterval')
+  await assert.rejects(second.command({ op: 'enable', roots: [resolve('.')] }), { code: 'EADDRINUSE' })
+  await wait(10)
+  assert.ok(clear.mock.callCount() > 0)
+})
 test('QR, single-use pair, persistence, individual revocation and forget', async (t) => {
   const { dir, host, start, request } = await pc(t)
   const { offer } = await host.command({ op: 'issue' })

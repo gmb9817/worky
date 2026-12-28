@@ -16,6 +16,13 @@ async function git(cwd, ...args) {
 }
 export async function worktrees(roots) {
   const projects = new Map()
+  const names = new Set()
+  const duplicates = new Set()
+  for (const root of new Set(roots)) {
+    const name = path.basename(root)
+    if (names.has(name)) duplicates.add(name)
+    names.add(name)
+  }
   for (const root of roots) {
     const list = await git(root, 'worktree', 'list', '--porcelain', '-z')
     for (const record of list.split('\0\0')) {
@@ -25,7 +32,8 @@ export async function worktrees(roots) {
       const cwd = await realpath(line.slice(9)).catch(() => null)
       if (!cwd) continue
       const branch = props.find((x) => x.startsWith('branch '))?.slice(18) || 'HEAD'
-      projects.set(cwd, { cwd, project: path.basename(root), branch })
+      const name = path.basename(root)
+      projects.set(cwd, { cwd, project: duplicates.has(name) ? root : name, branch })
     }
   }
   return [...projects.values()]
@@ -48,7 +56,7 @@ export async function browse(cwd, name) {
     if ((await lstat(target)).isSymbolicLink()) throw Error('링크를 열 수 없습니다.')
   }
   const rel = path.relative(cwd, await realpath(target))
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw Error('작업 폴더 밖입니다.')
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw Error('작업 폴더 밖입니다.')
   const info = await lstat(target)
   if (info.isDirectory()) {
     const entries = (await readdir(target, { withFileTypes: true }))
@@ -62,27 +70,38 @@ export async function browse(cwd, name) {
   if (data.includes(0)) throw Error('바이너리 파일입니다.')
   return { text: data.toString('utf8') }
 }
+const flags = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-color']
+function stat(line) {
+  const [a, d, ...parts] = line.replace(/\0$/, '').split('\t')
+  return { name: parts.join('\t'), add: +a || 0, del: +d || 0, binary: a === '-' }
+}
 export async function changes(cwd) {
   const base = await git(cwd, 'rev-parse', '--verify', 'HEAD')
     .then((x) => x.trim())
     .catch(() => null)
-  const flags = ['--no-ext-diff', '--no-textconv', '--no-renames']
-  const out = await git(cwd, 'diff', ...flags, '--numstat', '-z', ...(base ? [base] : []))
-  const files = out
-    .split('\0')
-    .filter(Boolean)
-    .map((line) => {
-      const [a, d, ...parts] = line.split('\t')
-      return { name: parts.join('\t'), add: +a || 0, del: +d || 0, binary: a === '-' }
-    })
-  const untracked = await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z')
-  for (const name of untracked.split('\0').filter(Boolean)) files.push({ name, add: 0, del: 0, new: true })
-  if (!base) {
-    const staged = await git(cwd, 'ls-files', '-z')
-    for (const name of staged.split('\0').filter(Boolean))
-      if (!files.some((f) => f.name === name)) files.push({ name, add: 0, del: 0, new: true })
+  const [out, listed] = await Promise.all([
+    base ? git(cwd, 'diff', ...flags, '--numstat', '-z', base) : git(cwd, 'ls-files', '--deleted', '-z'),
+    git(cwd, 'ls-files', '--others', ...(!base ? ['--cached'] : []), '--exclude-standard', '-z'),
+  ])
+  const files = new Map()
+  const deleted = new Set()
+  for (const line of out.split('\0').filter(Boolean)) {
+    if (!base) deleted.add(line)
+    else {
+      const file = stat(line)
+      files.set(file.name, file)
+    }
   }
-  return { base, files }
+  for (const name of new Set(listed.split('\0'))) {
+    if (!name || name.endsWith('/') || deleted.has(name)) continue
+    if (base && files.has(name)) {
+      // A staged removal plus an untracked replacement refers to one disk file.
+      const result = await git(cwd, 'diff', ...flags, '--numstat', '-z', base + ':' + name, '--', name)
+      if (result) files.set(name, { ...stat(result), name, replaced: true })
+      else files.delete(name)
+    } else files.set(name, { name, add: 0, del: 0, new: true })
+  }
+  return { base, files: [...files.values()] }
 }
 export async function diff(cwd, name) {
   const { base, files } = await changes(cwd)
@@ -90,19 +109,14 @@ export async function diff(cwd, name) {
   if (!file || file.binary) throw Error('비교할 수 없는 파일입니다. 새로고침해 주세요.')
   if (file.new || !base) {
     const { text } = await browse(cwd, name)
-    return {
-      text:
-        '@@ -0,0 +1 @@\n' +
-        text
-          .replace(/\n$/, '')
-          .split('\n')
-          .map((l) => '+' + l)
-          .join('\n'),
-      base,
-    }
+    if (text === undefined) throw Error('폴더는 비교할 수 없습니다.')
+    if (!text) return { text: '', base }
+    const lines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+    return { text: '@@ -0,0 +1,' + lines.length + ' @@\n+' + lines.join('\n+'), base }
   }
   return {
-    text: await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', base, '--', name),
+    text: await git(cwd, '-c', 'diff.suppressBlankEmpty=false', 'diff', ...flags,
+      file.replaced ? base + ':' + name : base, '--', name),
     base,
   }
 }

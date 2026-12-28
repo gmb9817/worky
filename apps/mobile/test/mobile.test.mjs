@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, rm, readFile, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
@@ -13,7 +14,8 @@ import { Terminals } from '../server/worky.mjs'
 import { decodeFrame } from '../../../packages/protocol/src/frames.ts'
 import { browse, changes, diff, worktrees } from '../server/files.mjs'
 import { codexModels, claudeModels, Codex, Claude, Gemini } from '../server/providers.mjs'
-import { chooseModel, sendDraft } from '../web/draft.js'
+import { chooseModel, sendDraft, syncDraft } from '../web/draft.js'
+import { acpSession } from './acp-fixture.mjs'
 
 const sample = { id: 'example', efforts: ['medium', 'high'], default: 'medium', image: true }
 const msg = { model: sample.id, effort: 'medium', text: '한글 입력', mode: 'start' }
@@ -33,6 +35,64 @@ class Fake {
     this.c.finish('interrupted')
   }
 }
+test('a start failure with an empty message must not run queued work', async () => {
+  const s = new Session()
+  const gate = Promise.withResolvers()
+  let calls = 0
+  await s.connect(class extends Fake {
+    start() { calls++; return gate.promise }
+  })
+  const first = s.send(msg)
+  await s.send({ ...msg, mode: 'queue' })
+  gate.reject(Error(''))
+  await assert.rejects(first)
+  assert.equal(calls, 1)
+  assert.equal(s.busy, false)
+  assert.match(s.messages.at(-1).text, /취소/)
+})
+test('a late ACP prompt cannot complete the next run', async () => {
+  const { session: s, finish } = acpSession('gemini')
+  await s.send({ ...msg, model: 'A', effort: 'low' })
+  s.exit(Error('closed'))
+  await s.connect(Fake)
+  await s.send(msg)
+  const id = s.runId
+  await finish()
+  assert.equal(s.runId, id)
+  assert.equal(s.busy, true)
+})
+test('Claude ending without a result cancels queued work', async () => {
+  const s = new Session({ models: [sample] })
+  const driver = new Claude()
+  driver.ctx = s
+  s.driver = driver
+  const gate = Promise.withResolvers()
+  let calls = 0
+  driver.query = async function* () {
+    calls++
+    await gate.promise
+    yield { type: 'system' }
+  }
+  await s.send(msg)
+  await s.send({ ...msg, mode: 'queue' })
+  gate.resolve()
+  await wait(0)
+  assert.equal(calls, 1)
+  assert.match(s.messages.at(-1).text, /결과.*취소/)
+})
+test('live history retains the visible window and active approval metadata', () => {
+  const s = new Session()
+  s.step('open', 'pending path', 'running')
+  for (let i = 0; i < 1000; i++) {
+    s.reply('text', String(i))
+    s.step(String(i), 'done', 'completed', 'x'.repeat(6000))
+  }
+  assert.equal(s.messages.length, 200)
+  assert.equal(s.steps.length, 101)
+  assert.equal(s.steps[0].title, 'pending path')
+  assert.equal(s.view().steps[0].id, '900')
+  assert.equal(s.view().messages[0].id, '800')
+})
 test('effort discovery and unsupported levels', async () => {
   assert.deepEqual(
     codexModels([
@@ -111,7 +171,8 @@ test('interleaved steering and Codex chunks produce a single complete answer', a
 test('a delayed send clears only the submitted draft fields', async () => {
   const draft = { ...msg, mode: 'queue', ref: { text: 'first' }, photo: 'photo1' }
   const response = Promise.withResolvers()
-  const sending = sendDraft(draft, { busy: false }, (payload) => {
+  const sending = sendDraft(draft, { busy: false }, ({ requestId, ...payload }) => {
+    assert.match(requestId, /^[a-f0-9]{32}$/)
     assert.deepEqual(payload, { ...msg, text: 'first\n\n' + msg.text, photo: 'photo1' })
     return response.promise
   })
@@ -123,7 +184,8 @@ test('a delayed send clears only the submitted draft fields', async () => {
   const active = { model: 'other', effort: '', busy: true }
   await assert.rejects(sendDraft(draft, active, () => Promise.reject(Error('offline'))), /offline/)
   assert.deepEqual(draft, next)
-  await sendDraft(draft, active, async (payload) => {
+  await sendDraft(draft, active, async ({ requestId, ...payload }) => {
+    assert.match(requestId, /^[a-f0-9]{32}$/)
     assert.deepEqual(payload, {
       mode: 'steer', model: 'other', effort: '', text: 'second\n\nnext', photo: 'photo2',
     })
@@ -175,7 +237,7 @@ test('a partial or blank answer leaves the question available for correction', (
   s.answer({ key, value })
   assert.deepEqual(results, [value])
 })
-test('ACP only offers a thought level for the active model and applies it before prompting', async () => {
+test('ACP does not infer levels for unseen models and applies a selected level before prompting', async () => {
   const s = new Session({ remote: 'remote-id' })
   const g = new Gemini()
   g.ctx = s
@@ -297,6 +359,75 @@ test('ACP restores the queued model before validating effort, including a follow
     assert.equal(s.queue.length, 0)
   }
 })
+test('a change of effort options never redirects a draft to the running model', () => {
+  for (const agent of ['gemini', 'agy', 'codex', 'claude']) {
+    const draft = { mode: 'queue', model: 'A', effort: 'high', text: 'draft', ref: { text: 'code' }, photo: 'img' }
+    const session = {
+      agent, ready: true, busy: true, model: 'B', effort: 'low',
+      models: [{ id: 'A', efforts: ['medium'], default: 'medium' }, { id: 'B', efforts: ['low'] }],
+    }
+    syncDraft(draft, { ...session, ready: false, models: [] })
+    assert.equal(draft.effort, 'high')
+    syncDraft(draft, session)
+    assert.equal(draft.model, 'A')
+    assert.equal(draft.effort, 'medium')
+    const saved = structuredClone(draft)
+    syncDraft(draft, { ...session, models: [session.models[1]] })
+    assert.deepEqual(draft, saved)
+    syncDraft(draft, { ...session, models: [{ id: 'A', efforts: [] }, session.models[1]] })
+    assert.deepEqual(draft, { ...saved, effort: '' })
+  }
+})
+test('delayed or mismatched ACP selections cannot submit the old model or overwrite the draft', async () => {
+  const { session } = acpSession('agy')
+  const view = session.view()
+  const draft = { mode: 'queue', model: 'A', effort: 'high', text: 'draft' }
+  const response = Promise.withResolvers()
+  const selecting = chooseModel(draft, view, view.models[1], () => response.promise)
+  const sent = []
+  await assert.rejects(sendDraft(draft, view, (p) => sent.push(p)), /모델 변경/)
+  await assert.rejects(chooseModel(draft, view, view.models[2], async () => view), /모델 변경/)
+  assert.deepEqual(sent, [])
+  draft.text = 'typing while waiting'
+  response.resolve(view)
+  await assert.rejects(selecting, /선택한 모델/)
+  assert.deepEqual(draft, { mode: 'queue', model: 'A', effort: 'high', text: 'typing while waiting' })
+  await chooseModel(draft, view, view.models[0], async () => view)
+  assert.equal(draft.effort, 'high')
+})
+test('ACP remembers only the selected model’s levels and revalidates them at execution time', async () => {
+  const { session: s, prompts, levels, finish } = acpSession('gemini')
+  await s.send({ mode: 'start', model: 'A', effort: 'high', text: 'initial' })
+  await s.send({ mode: 'queue', model: 'B', text: 'second' })
+  await finish()
+  assert.deepEqual(s.models.map((m) => m.efforts), [['low', 'high'], ['low'], []])
+  for (const model of ['B', 'C'])
+    await assert.rejects(s.send({ mode: 'queue', model, effort: 'high', text: 'invalid' }), /생각 수준/)
+  await s.send({ mode: 'queue', model: 'A', effort: 'high', text: 'previously valid' })
+  levels.A = ['low']
+  await finish()
+  assert.deepEqual(prompts, [['A', 'high', 'initial'], ['B', 'low', 'second']])
+  assert.equal(s.busy, false)
+  assert.match(s.messages.at(-1).text, /예약 요청.*생각 수준/)
+  assert.deepEqual(s.models[0].efforts, ['low'])
+})
+test('choosing the already loaded ACP model corrects stale saved session metadata', async () => {
+  const { session: s, provider } = acpSession('agy')
+  s.model = 'B'
+  s.effort = ''
+  await provider.choose('A')
+  assert.equal(s.view().model, 'A')
+  assert.equal(s.view().effort, 'low')
+})
+test('disconnect during model selection cannot acknowledge an unsent draft', async () => {
+  const { session: s, prompts } = acpSession('gemini')
+  const draft = { mode: 'queue', model: 'A', effort: 'high', text: 'keep me' }
+  const sending = sendDraft(draft, s.view(), (payload) => s.send(payload))
+  s.exit(Error('offline'))
+  await assert.rejects(sending, /연결/)
+  assert.equal(draft.text, 'keep me')
+  assert.deepEqual(prompts, [])
+})
 test('queued validation failure is visible and does not leave a stuck queue', async () => {
   const s = new Session({})
   await s.connect(Fake)
@@ -403,6 +534,54 @@ async function repo(t) {
   run('-c', 'user.name=Worky', '-c', 'user.email=test@example.org', 'commit', '-m', 'fixture')
   return dir
 }
+test('refresh restores missing worktrees and failed persistence is retried at shutdown', async (t) => {
+  const cwd = await realpath(await repo(t))
+  const state = join(cwd, 'state')
+  const linked = join(cwd, 'linked')
+  await mkdir(state)
+  const cache = join(state, createHash('sha256').update(JSON.stringify([cwd])).digest('hex') + '.json')
+  await writeFile(cache, JSON.stringify([{ id: 'restored', cwd: linked, name: 'saved' }]))
+  const failure = Promise.withResolvers()
+  const saved = []
+  const host = await bridge([cwd], state, { onSaveError: (message) => {
+    saved.push(message)
+    if (message) failure.resolve(message)
+  } })
+  host.server.listen(0, '127.0.0.1')
+  await once(host.server, 'listening')
+  t.after(() => { if (host.server.listening) host.server.close() })
+  async function call(token, op, extra) {
+    const res = await fetch('http://127.0.0.1:' + host.server.address().port + '/api', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+      body: JSON.stringify({ op, ...extra }),
+    })
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+  const { key } = await call(host.issue(), 'pair')
+  assert.deepEqual((await call(key, 'sync')).list, [])
+  gitAt(cwd, 'worktree', 'add', '-b', 'restored', linked)
+  const sync = () => call(key, 'sync', { id: 'restored', refresh: true })
+  const refreshed = await sync()
+  assert.deepEqual(refreshed.trees.map((tree) => tree.cwd), [cwd, linked])
+  assert.equal(refreshed.active?.name, 'saved')
+  await mkdir(cache + '.tmp')
+  // A failed agent initialization should never be necessary for the save test.
+  const { providers } = await import('../server/providers.mjs')
+  providers.fixture = class extends Fake { close() {} }
+  t.after(() => { delete providers.fixture })
+  await call(key, 'create', { agent: 'fixture', cwd })
+  assert.match(await Promise.race([failure.promise, wait(4000, 'timeout', { ref: false })]), /저장 실패/)
+  assert.equal((await sync()).list.length, 2)
+  assert.equal(JSON.parse(await readFile(cache, 'utf8')).length, 1)
+  await rm(cache + '.tmp', { recursive: true })
+  const closed = once(host.server, 'close')
+  host.server.close()
+  await closed
+  assert.equal(saved.at(-1), '')
+  assert.equal(JSON.parse(await readFile(cache, 'utf8')).length, 2)
+})
 test('bare repositories expose only their linked working directories', async (t) => {
   const cwd = await repo(t)
   const bare = join(cwd, 'mirror.git')
@@ -424,6 +603,51 @@ test('diff, worktree and repository containment', async (t) => {
   assert.match((await diff(cwd, '신규.txt')).text, /\+안녕/)
   await assert.rejects(browse(cwd, '../outside'))
   await assert.rejects(browse(cwd, '.git/config'))
+})
+const gitAt = (cwd, ...args) => execFileSync('git', args, { cwd, windowsHide: true })
+test('review: dot-prefixed names remain readable', async (t) => {
+  const cwd = await repo(t)
+  await writeFile(join(cwd, '..notes'), 'hello')
+  assert.equal((await browse(cwd, '..notes')).text, 'hello')
+})
+test('review: new files have exact hunk counts and no phantom line', async (t) => {
+  const cwd = await repo(t)
+  await writeFile(join(cwd, 'new'), 'first\r\n\r\nlast\r\n')
+  assert.equal((await diff(cwd, 'new')).text, '@@ -0,0 +1,3 @@\n+first\n+\n+last')
+  await writeFile(join(cwd, 'new'), '')
+  assert.equal((await diff(cwd, 'new')).text, '')
+})
+test('review: compare recreated files against HEAD once', async (t) => {
+  const cwd = await repo(t)
+  gitAt(cwd, 'rm', '--cached', 'a.txt')
+  await writeFile(join(cwd, 'a.txt'), 'two\n')
+  const { files } = await changes(cwd)
+  assert.deepEqual(files.map((x) => [x.name, x.add, x.del]), [['a.txt', 1, 1]])
+  assert.match((await diff(cwd, 'a.txt')).text, /-one\n\+two/)
+})
+test('review: unborn branches compare the disk to an empty tree', async (t) => {
+  const cwd = await repo(t)
+  gitAt(cwd, 'checkout', '--orphan', 'fresh')
+  await rm(join(cwd, 'a.txt'))
+  assert.deepEqual((await changes(cwd)).files, [])
+})
+test('review: color and blank-line preferences cannot change patch parsing', async (t) => {
+  const cwd = await repo(t)
+  gitAt(cwd, 'config', 'color.diff', 'always')
+  gitAt(cwd, 'config', 'diff.suppressBlankEmpty', 'true')
+  await writeFile(join(cwd, 'a.txt'), 'two\n')
+  assert.match((await diff(cwd, 'a.txt')).text, /^@@ /m)
+})
+test('review: nested repositories do not create unopenable file rows', async (t) => {
+  const cwd = await repo(t)
+  gitAt(cwd, 'init', 'nested')
+  assert.deepEqual((await changes(cwd)).files, [])
+})
+test('review: identical repository names still have distinct project filters', async (t) => {
+  const cwd = await repo(t)
+  const roots = ['one/repo', 'two/repo'].map((p) => join(cwd, p))
+  for (const root of roots) gitAt(cwd, 'init', root)
+  assert.equal(new Set((await worktrees(roots)).map((x) => x.project)).size, 2)
 })
 test('single-use pairing, authorized refresh, revocation', async (t) => {
   const dir = await repo(t)

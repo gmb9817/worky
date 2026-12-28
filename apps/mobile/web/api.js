@@ -1,6 +1,13 @@
 import { demo } from './demo.js'
 export const native = window.WorkyAndroid
-let key = native ? native.token() : sessionStorage.getItem('workyKey') || ''
+function browserKey() {
+  try {
+    return sessionStorage.getItem('workyKey') || ''
+  } catch {
+    return ''
+  }
+}
+let key = native ? native.token() : browserKey()
 let url = native?.address() || location.origin
 let sample = false
 // An Activity can outlive its document and still deliver that document's callbacks.

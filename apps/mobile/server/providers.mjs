@@ -267,6 +267,9 @@ export class Codex {
 }
 
 export class Gemini {
+  // ACP reports thought levels for the active model only. Remember each
+  // model's own options within this connection, never another model's.
+  levels = new Map()
   configure(options) {
     const values = (opt) => (opt?.options || []).flatMap((o) => o.options || [o])
     this.modelOption = options.find((o) => o.category === 'model')
@@ -274,12 +277,17 @@ export class Gemini {
     this.model = this.modelOption?.currentValue || this.model || 'default'
     const models = values(this.modelOption)
     if (!models.length) models.push({ value: this.model, name: this.model })
+    const previous = this.levels
+    this.levels = new Map(models.map(({ value }) => [
+      value,
+      value === this.model ? values(this.effortOption).map((o) => o.value) : previous.get(value) || [],
+    ]))
     return models.map((m) => ({
       id: m.value,
       label: m.name || m.value,
       preferred: m.value === this.model,
       image: this.image,
-      efforts: m.value === this.model ? values(this.effortOption).map((o) => o.value) : [],
+      efforts: this.levels.get(m.value),
       default: m.value === this.model ? this.effortOption?.currentValue : '',
     }))
   }
@@ -299,7 +307,17 @@ export class Gemini {
   }
   async selectModel(model) {
     if (!this.ctx.models.some((m) => m.id === model)) throw Error('지원하지 않는 모델입니다.')
-    if (this.model === model) return
+    if (this.model === model) {
+      // A restored snapshot can name a different model than session/load.
+      // Choosing the provider's current model then needs no RPC, but its
+      // response must still describe the requested model.
+      if (this.ctx.model !== model) {
+        this.ctx.model = model
+        this.ctx.effort = this.effortOption?.currentValue || ''
+        this.ctx.touch()
+      }
+      return
+    }
     if (this.modelOption) {
       await this.setOption(this.modelOption, model)
       if (this.model !== model) throw Error('선택한 모델로 변경하지 못했어요.')
@@ -357,17 +375,21 @@ export class Gemini {
   }
   async start(m) {
     const sessionId = this.ctx.remote
-    if (m.effort && this.effortOption && m.effort !== this.effortOption.currentValue) {
-      await this.setOption(this.effortOption, m.effort)
-      if (this.effortOption?.currentValue !== m.effort || this.model !== m.model)
-        throw Error('선택한 모델과 생각 수준을 적용하지 못했어요.')
+    const runId = this.ctx.runId
+    const finish = (error) => {
+      if (this.ctx.runId === runId) this.ctx.finish(error)
     }
+    if (this.model !== m.model) throw Error('실행할 모델이 변경됐어요. 다시 선택하세요.')
+    if (m.effort && this.effortOption && m.effort !== this.effortOption.currentValue)
+      await this.setOption(this.effortOption, m.effort)
+    if (this.model !== m.model || (m.effort && this.effortOption?.currentValue !== m.effort))
+      throw Error('선택한 모델과 생각 수준을 적용하지 못했어요.')
     const prompt = [{ type: 'text', text: m.text }]
     if (m.photo)
       prompt.push({ type: 'image', mimeType: m.photo.split(';')[0].slice(5), data: m.photo.split(',')[1] })
     this.rpc.ask('session/prompt', { sessionId, prompt }, 0).then(
-      (r) => this.ctx.finish(r.stopReason === 'end_turn' ? null : r.stopReason),
-      (err) => this.ctx.finish(err.message),
+      (r) => finish(r?.stopReason === 'end_turn' ? null : r?.stopReason || '작업 완료 확인 실패'),
+      (err) => finish(err?.message || '작업 실행 실패'),
     )
   }
   stop() {
@@ -480,12 +502,12 @@ export class Claude {
       },
     }))
     this.consume(run, release)
-      .catch((e) => c.finish(e.message))
+      .catch((e) => c.finish(e?.message || 'Claude 작업 오류'))
       .finally(release)
   }
   async consume(run, release) {
     const c = this.ctx
-    let error
+    let error = 'Claude 작업 결과를 받기 전에 연결이 종료됐어요.'
     for await (const ev of run) {
       if (ev.session_id) c.remote = ev.session_id
       if (ev.type === 'assistant')
@@ -503,7 +525,7 @@ export class Claude {
               typeof b.content === 'string' ? b.content : '',
             )
       if (ev.type === 'result') {
-        if (ev.is_error) error = ev.errors?.join('\n') || 'Claude 작업 오류'
+        error = ev.is_error ? ev.errors?.join('\n') || 'Claude 작업 오류' : null
         release()
       }
     }

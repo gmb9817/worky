@@ -37,8 +37,16 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     const saved = history
       .filter((s) => !sessions.has(s.id))
       .concat([...sessions.values()].map((s) => s.snapshot()))
-    writeFileSync(cache + '.tmp', JSON.stringify(saved), { mode: 0o600 })
-    renameSync(cache + '.tmp', cache)
+    try {
+      writeFileSync(cache + '.tmp', JSON.stringify(saved), { mode: 0o600 })
+      renameSync(cache + '.tmp', cache)
+      options.onSaveError?.('')
+    } catch (error) {
+      const message = '모바일 대화 기록 저장 실패 (' + (error.code || 'IO') + ')'
+      if (options.onSaveError) options.onSaveError(message)
+      else console.error(message)
+      if (!closed) timer = setTimeout(persist, 5000).unref()
+    }
   }
   function touch() {
     if (closed) return
@@ -46,7 +54,11 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     if (!timer) timer = setTimeout(persist, 800)
   }
   const valid = (cwd) => trees.some((t) => t.cwd === cwd)
-  for (const s of history) if (valid(s.cwd)) sessions.set(s.id, new Session(s, touch))
+  function restore() {
+    for (const s of history)
+      if (!sessions.has(s.id) && valid(s.cwd)) sessions.set(s.id, new Session(s, touch))
+  }
+  restore()
   const term = new Terminals(
     process.env.WORKY_WS || 'ws://127.0.0.1:7433/v1/ws',
     process.env.WORKY_TOKEN_FILE,
@@ -60,15 +72,16 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     }
   }
   async function route(b, device) {
-    const s = sessions.get(b.id)
     switch (b.op) {
       case 'status':
         return counts()
       case 'sync': {
         if (b.refresh) {
           trees = await worktrees(roots)
+          restore()
           revision++
         }
+        const active = sessions.get(b.id)
         const routes = options.routes?.()
         if (b.revision === revision && b.instance === instance) return { same: true, routes }
         return {
@@ -79,7 +92,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
           pty: term.enabled,
           revision,
           list: [...sessions.values()].filter((x) => valid(x.cwd)).map((x) => x.view(false)),
-          active: s && valid(s.cwd) ? s.view() : null,
+          active: active && valid(active.cwd) ? active.view() : null,
         }
       }
       case 'create': {
@@ -98,6 +111,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       case 'termPoll':
         return term.poll(b, device)
     }
+    const s = sessions.get(b.id)
     const cwd = s?.cwd ?? b.cwd
     if (!valid(cwd)) throw Error('등록되지 않은 작업 폴더입니다.')
     switch (b.op) {
@@ -206,11 +220,12 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     closed = true
     devices.cancel()
     term.dispose()
+    // Record interrupted work before removing the in-memory queue.
+    if (timer) persist()
     for (const s of sessions.values()) {
       s.queue = []
       s.driver?.close()
     }
-    if (timer) persist()
   })
   return { server, issue: devices.issue, revoke }
 }
