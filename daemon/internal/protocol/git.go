@@ -11,18 +11,20 @@ const (
 	ActivityIdle Activity = "idle"
 )
 
-// The kinds of fs.search.
+// SearchKind is what fs.search looks at.
+type SearchKind string
+
 const (
-	SearchName    = "name"
-	SearchContent = "content"
+	SearchName    SearchKind = "name"
+	SearchContent SearchKind = "content"
 )
 
 type FsSearchParams struct {
-	Root          string `json:"root"`
-	Query         string `json:"query"`
-	Kind          string `json:"kind"`
-	CaseSensitive bool   `json:"caseSensitive,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
+	Root          string     `json:"root"`
+	Query         string     `json:"query"`
+	Kind          SearchKind `json:"kind"`
+	CaseSensitive bool       `json:"caseSensitive,omitempty"`
+	Limit         int        `json:"limit,omitempty"`
 }
 
 // SearchMatch is one line that matched a content search.
@@ -44,7 +46,8 @@ type FsSearchResult struct {
 	Truncated bool          `json:"truncated"`
 }
 
-// GitPathParams is the params of git.status.
+// GitPathParams is the params of the git methods that take only a directory:
+// git.status, git.branches, git.fetch, git.pull, git.push and git.watch.
 type GitPathParams struct {
 	Path string `json:"path"`
 }
@@ -71,10 +74,12 @@ type GitStatusResult struct {
 	Ahead    int       `json:"ahead"`
 	Behind   int       `json:"behind"`
 	Files    []GitFile `json:"files"`
+	// Truncated is true when there are more files than fit in one message.
+	Truncated bool `json:"truncated"`
 }
 
-// GitFilesParams is the params of git.stage and git.unstage. Files are
-// relative to the worktree's root.
+// GitFilesParams is the params of git.stage, git.unstage and git.discard.
+// Files are relative to the worktree's root.
 type GitFilesParams struct {
 	Path  string   `json:"path"`
 	Files []string `json:"files"`
@@ -87,4 +92,41 @@ type GitCommitParams struct {
 
 type GitCommitResult struct {
 	Head string `json:"head"`
+}
+
+// GitDiffParams names one side of one changed file. File and OrigPath are as
+// git.status gives them.
+type GitDiffParams struct {
+	Path     string `json:"path"`
+	File     string `json:"file"`
+	OrigPath string `json:"origPath,omitempty"`
+	Staged   bool   `json:"staged,omitempty"`
+}
+
+// GitDiffResult carries a patch. Patch is base64 on the wire.
+type GitDiffResult struct {
+	Patch     []byte `json:"patch"`
+	Binary    bool   `json:"binary"`
+	Truncated bool   `json:"truncated"`
+}
+
+// GitBranch is one branch, a local one or git's copy of one on a remote.
+type GitBranch struct {
+	Name   string `json:"name"`
+	Remote bool   `json:"remote"`
+	// CommittedAt is the time of its last commit. RFC 3339.
+	CommittedAt string `json:"committedAt"`
+	// Worktree is the worktree that has it checked out, or nil.
+	Worktree *string `json:"worktree"`
+}
+
+type GitBranchesResult struct {
+	Branches  []GitBranch `json:"branches"`
+	Truncated bool        `json:"truncated"`
+}
+
+// GitWatchParams is the params of git.unwatch, the result of git.watch and
+// the data of git.changed.
+type GitWatchParams struct {
+	Watch uint32 `json:"watch"`
 }

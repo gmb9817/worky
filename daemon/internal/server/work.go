@@ -2,14 +2,20 @@ package server
 
 import (
 	"errors"
+	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/sirin-interact/worky/daemon/internal/files"
+	"github.com/sirin-interact/worky/daemon/internal/guard"
 	"github.com/sirin-interact/worky/daemon/internal/project"
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 	"github.com/sirin-interact/worky/daemon/internal/search"
 	"github.com/sirin-interact/worky/daemon/internal/watch"
 )
+
+// How long removing a worktree waits for a look into it to end.
+const removeWait = 20 * time.Second
 
 // work is a request that runs beside the read loop, because git or a disk
 // can take its time. then, when set, runs in the writer after the response
@@ -18,7 +24,7 @@ type work func() (result any, then func(), perr *protocol.Error)
 
 // start runs a request beside the read loop. The read loop itself never
 // waits: it is also what takes keystrokes and the answers to pings.
-func (c *conn) start(id uint64, run work) {
+func (c *conn) start(id uint64, method string, run work) {
 	if c.waiting.Add(1) > maxWaiting {
 		c.waiting.Add(-1)
 		c.send(protocol.Response{ID: id, Error: protocol.Errorf(protocol.ErrBusy,
@@ -32,7 +38,7 @@ func (c *conn) start(id uint64, run work) {
 			c.waiting.Add(-1)
 			return
 		}
-		result, then, perr := run()
+		result, then, perr := guarded(method, run)
 		// The slot is kept until the response is on the wire, so a client
 		// that does not read cannot make responses pile up.
 		written := func() {
@@ -48,6 +54,15 @@ func (c *conn) start(id uint64, run work) {
 		}
 		c.sendThen(protocol.Response{ID: id, Result: mustMarshal(result)}, written)
 	}()
+}
+
+// guarded runs work, and answers with an error when it panics. A mistake in
+// one request must not take every session on the machine with it.
+func guarded(method string, run work) (result any, then func(), perr *protocol.Error) {
+	if !guard.Do(method, func() { result, then, perr = run() }) {
+		return nil, nil, protocol.Errorf(protocol.ErrInternal, "the daemon ran into a mistake of its own, and wrote it to its log")
+	}
+	return result, then, perr
 }
 
 // answer makes work of a function from params to a result.
@@ -76,6 +91,24 @@ func (c *conn) background(req protocol.Request) work {
 	projects, sessions := c.srv.Projects, c.srv.Sessions
 
 	switch req.Method {
+	case protocol.MethodDaemonStop:
+		return func() (any, func(), *protocol.Error) {
+			slog.Info("a client stops the daemon", "remote", c.remote)
+			return empty{}, c.srv.Stop, nil
+		}
+
+	case protocol.MethodSessionClose:
+		// The program gets a moment to finish. It counts as a change to the
+		// worktree, for what it did last.
+		return c.touches(do(req, func(p protocol.SessionIDParams) *protocol.Error { return sessions.Close(p.SessionID) }))
+
+	case protocol.MethodNetworkList:
+		return answer(req, func(empty) (protocol.NetworkResult, *protocol.Error) { return c.srv.Sharer.Status() })
+	case protocol.MethodNetworkShare:
+		return answer(req, func(p protocol.NetworkShareParams) (protocol.NetworkResult, *protocol.Error) {
+			return c.srv.Sharer.Set(p.Interfaces)
+		})
+
 	case protocol.MethodProjectList:
 		return answer(req, func(empty) (protocol.ProjectListResult, *protocol.Error) {
 			return protocol.ProjectListResult{Projects: projects.List()}, nil
@@ -99,13 +132,21 @@ func (c *conn) background(req protocol.Request) work {
 			worktree, perr := projects.CreateWorktree(p)
 			return protocol.WorktreeResult{Worktree: worktree}, perr
 		})
+	case protocol.MethodWorktreeRename:
+		return do(req, func(p protocol.WorktreeRenameParams) *protocol.Error {
+			return projects.RenameWorktree(p.ProjectID, p.Path, p.Title)
+		})
 	case protocol.MethodWorktreeRemove:
 		return do(req, func(p protocol.WorktreeRemoveParams) *protocol.Error {
 			worktree, perr := projects.FindWorktree(p.ProjectID, p.Path)
 			if perr != nil {
 				return perr
 			}
-			if sessions.InWorktree(worktree.Path) {
+			c.srv.trees.remove(worktree.Path, removeWait)
+			defer c.srv.trees.removeDone(worktree.Path)
+			// After the wait, in which a session may have come. One that was
+			// not matched to its worktree yet is looked up.
+			if sessions.InWorktree(worktree.Path, func(cwd string) bool { return project.Within(worktree.Path, cwd) }) {
 				return protocol.Errorf(protocol.ErrInUse, "close the sessions in %q first", worktree.Path)
 			}
 			return projects.RemoveWorktree(p)
@@ -126,13 +167,13 @@ func (c *conn) background(req protocol.Request) work {
 	case protocol.MethodFsRead:
 		return answer(req, files.Read)
 	case protocol.MethodFsWrite:
-		return answer(req, files.Write)
+		return c.touches(answer(req, files.Write))
 	case protocol.MethodFsMkdir:
 		return do(req, func(p protocol.FsPathParams) *protocol.Error { return files.Mkdir(p.Path) })
 	case protocol.MethodFsRename:
-		return do(req, func(p protocol.FsRenameParams) *protocol.Error { return files.Rename(p.From, p.To) })
+		return c.touches(do(req, func(p protocol.FsRenameParams) *protocol.Error { return files.Rename(p.From, p.To) }))
 	case protocol.MethodFsRemove:
-		return do(req, func(p protocol.FsRemoveParams) *protocol.Error { return files.Remove(p.Path, p.Recursive) })
+		return c.touches(do(req, func(p protocol.FsRemoveParams) *protocol.Error { return files.Remove(p.Path, p.Recursive) }))
 
 	case protocol.MethodFsSearch:
 		// A search ends with the connection that asked for it.
@@ -145,13 +186,54 @@ func (c *conn) background(req protocol.Request) work {
 			return project.Status(p.Path)
 		})
 	case protocol.MethodGitStage:
-		return do(req, func(p protocol.GitFilesParams) *protocol.Error { return project.Stage(p.Path, p.Files) })
+		return c.touches(do(req, func(p protocol.GitFilesParams) *protocol.Error { return project.Stage(p.Path, p.Files) }))
 	case protocol.MethodGitUnstage:
-		return do(req, func(p protocol.GitFilesParams) *protocol.Error { return project.Unstage(p.Path, p.Files) })
+		return c.touches(do(req, func(p protocol.GitFilesParams) *protocol.Error { return project.Unstage(p.Path, p.Files) }))
+	case protocol.MethodGitDiscard:
+		return c.touches(do(req, func(p protocol.GitFilesParams) *protocol.Error { return project.Discard(p.Path, p.Files) }))
 	case protocol.MethodGitCommit:
-		return answer(req, func(p protocol.GitCommitParams) (protocol.GitCommitResult, *protocol.Error) {
+		return c.touches(answer(req, func(p protocol.GitCommitParams) (protocol.GitCommitResult, *protocol.Error) {
 			head, perr := project.Commit(p.Path, p.Message)
 			return protocol.GitCommitResult{Head: head}, perr
+		}))
+	case protocol.MethodGitDiff:
+		return answer(req, project.Diff)
+	case protocol.MethodGitBranches:
+		return answer(req, func(p protocol.GitPathParams) (protocol.GitBranchesResult, *protocol.Error) {
+			return project.Branches(p.Path)
+		})
+	case protocol.MethodGitFetch:
+		return c.touches(do(req, func(p protocol.GitPathParams) *protocol.Error { return project.Fetch(p.Path) }))
+	case protocol.MethodGitPull:
+		return c.touches(do(req, func(p protocol.GitPathParams) *protocol.Error { return project.Pull(p.Path) }))
+	case protocol.MethodGitPush:
+		return c.touches(do(req, func(p protocol.GitPathParams) *protocol.Error { return project.Push(p.Path) }))
+
+	case protocol.MethodGitWatch:
+		return func() (any, func(), *protocol.Error) {
+			params, perr := decode[protocol.GitPathParams](req)
+			if perr != nil {
+				return nil, nil, perr
+			}
+			tw, perr := c.watchTree(params.Path)
+			if perr != nil {
+				return nil, nil, perr
+			}
+			// Followed only from here on, so no event for the watch comes
+			// before the response that names it.
+			return protocol.GitWatchParams{Watch: tw.id}, func() { go c.followTree(tw) }, nil
+		}
+	case protocol.MethodGitUnwatch:
+		return do(req, func(p protocol.GitWatchParams) *protocol.Error {
+			c.mu.Lock()
+			tw := c.trees[p.Watch]
+			delete(c.trees, p.Watch)
+			c.mu.Unlock()
+			if tw == nil {
+				return protocol.Errorf(protocol.ErrNotFound, "no such watch")
+			}
+			close(tw.stop)
+			return nil
 		})
 
 	case protocol.MethodFsWatch:
@@ -279,7 +361,8 @@ func merge(held *watch.Change, change watch.Change) *watch.Change {
 func (c *conn) unwatchAll() {
 	c.mu.Lock()
 	watches := c.watches
-	c.watches = nil
+	// What follows a tree ends with c.ctx.
+	c.watches, c.trees = nil, nil
 	c.mu.Unlock()
 	for _, dw := range watches {
 		dw.watch.Stop()

@@ -6,14 +6,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirin-interact/worky/daemon/internal/auth"
 	"github.com/sirin-interact/worky/daemon/internal/project"
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 	"github.com/sirin-interact/worky/daemon/internal/session"
+	"github.com/sirin-interact/worky/daemon/internal/share"
 	"github.com/sirin-interact/worky/daemon/internal/watch"
 )
+
+// The most a report may weigh, in bytes.
+const maxReport = 4 << 10
 
 // The origins the Worky app's pages are served from.
 var appOrigins = []string{
@@ -34,9 +39,13 @@ type Options struct {
 	Projects *project.Manager
 	// Watcher watches directories for the clients.
 	Watcher *watch.Watcher
+	// Sharer makes the daemon reachable from other machines.
+	Sharer *share.Sharer
 	// AllowedOrigins lists web origins that may connect besides the app's
 	// own, for example a development server.
 	AllowedOrigins []string
+	// Stop ends the daemon. It must not block.
+	Stop func()
 	// HelloTimeout is how long a new connection may take to send hello.
 	// Zero means 5 seconds.
 	HelloTimeout time.Duration
@@ -45,6 +54,10 @@ type Options struct {
 type server struct {
 	Options
 	origins map[string]bool
+	// touched counts the requests that may have changed what git says about
+	// a worktree.
+	touched atomic.Uint64
+	trees   treeLocks
 }
 
 // New returns the daemon's handler.
@@ -56,6 +69,10 @@ func New(o Options) http.Handler {
 	// whenever the worktrees change.
 	o.Sessions.SetWorktreeOf(o.Projects.WorktreeOf)
 	o.Projects.OnWorktrees(o.Sessions.Relocate)
+	o.Sessions.Relocate()
+	// What was worked on in a worktree is remembered with the worktree, and
+	// so outlives the session.
+	o.Sessions.OnTitle(o.Projects.NoteTitle)
 
 	s := &server{Options: o, origins: make(map[string]bool)}
 	for _, origin := range append(appOrigins, o.AllowedOrigins...) {
@@ -66,7 +83,27 @@ func New(o Options) http.Handler {
 	mux.Handle("GET /v1/health", auth.Require(o.Token, http.HandlerFunc(s.health)))
 	// The token for this one travels in the first message, not in a header.
 	mux.HandleFunc("GET /v1/ws", s.serveWebSocket)
+	// This one is for the programs in the sessions, which are given a key for
+	// it and never see the token.
+	mux.HandleFunc("POST /v1/report/{key}", s.report)
 	return mux
+}
+
+func (s *server) report(w http.ResponseWriter, r *http.Request) {
+	var body protocol.Report
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxReport)).Decode(&body); err != nil {
+		http.Error(w, "malformed report", http.StatusBadRequest)
+		return
+	}
+	if perr := s.Sessions.Report(r.PathValue("key"), body); perr != nil {
+		status := http.StatusBadRequest
+		if perr.Code == protocol.ErrNotFound {
+			status = http.StatusNotFound
+		}
+		http.Error(w, perr.Message, status)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) health(w http.ResponseWriter, r *http.Request) {

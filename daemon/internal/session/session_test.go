@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -395,4 +396,287 @@ func TestBuildEnv(t *testing.T) {
 	if runtime.GOOS != "windows" && got["TERM"] != "xterm-256color" {
 		t.Fatalf("TERM = %q", got["TERM"])
 	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if got["LC_CTYPE"] != utf8Locale {
+		t.Errorf("without a locale, LC_CTYPE = %q", got["LC_CTYPE"])
+	}
+	for _, entry := range []string{"LANG=ko_KR.UTF-8", "LC_ALL=C"} {
+		if env := buildEnv([]string{"LC_CTYPE=", entry}); slices.Contains(env, "LC_CTYPE="+utf8Locale) {
+			t.Errorf("%s was overruled: %q", entry, env)
+		}
+	}
+	if env := buildEnv(nil, map[string]string{"LANG": "ja_JP.eucJP"}); slices.Contains(env, "LC_CTYPE="+utf8Locale) {
+		t.Errorf("a client's LANG was overruled: %q", env)
+	}
+}
+
+// environment notes what it is asked for, and finds a program when it is
+// told to look again.
+type environment struct {
+	touched, updated int
+	found            string
+}
+
+func (e *environment) Touch() { e.touched++ }
+func (e *environment) Update() {
+	e.updated++
+	os.Setenv("PATH", e.found+string(filepath.ListSeparator)+os.Getenv("PATH"))
+}
+
+func TestProgramInstalledAMomentAgo(t *testing.T) {
+	t.Setenv("PATH", os.Getenv("PATH")) // puts it back in the end
+	m, _ := newManager(t)
+	dir, name := t.TempDir(), "worky-new-tool"
+	if runtime.GOOS == "windows" {
+		name += ".bat"
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := &environment{found: dir}
+	m.SetEnvironment(env)
+	startHelper(t, m, ptytest.Echo)
+	if env.touched != 1 || env.updated != 0 {
+		t.Errorf("for a program that is there: %+v", env)
+	}
+	if _, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{"worky-new-tool"}}); perr != nil {
+		t.Errorf("a program installed a moment ago: %v", perr)
+	}
+	if env.updated != 1 {
+		t.Errorf("looked %d times", env.updated)
+	}
+	if _, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{"no-such-tool"}}); perr == nil || perr.Code != protocol.ErrSpawnFailed {
+		t.Errorf("a program that is not there at all: %v", perr)
+	}
+}
+
+func TestCloseLetsTheProgramFinish(t *testing.T) {
+	m, _ := newManager(t)
+	s := startHelper(t, m, ptytest.Farewell)
+	follow(t, s).waitFor("ready")
+	if perr := m.Close(s.Info().ID); perr != nil {
+		t.Fatal(perr)
+	}
+	if data, err := os.ReadFile(filepath.Join(workDir, ptytest.FarewellFile)); err != nil || string(data) != "bye" {
+		t.Errorf("the program could not finish: %q, %v", data, err)
+	}
+}
+
+func TestCloseEndsAProgramThatStays(t *testing.T) {
+	m, _ := newManager(t)
+	s := startHelper(t, m, ptytest.Stubborn)
+	follow(t, s).waitFor("ready")
+	s.mu.Lock()
+	run := s.run
+	s.mu.Unlock()
+
+	start := time.Now()
+	if perr := m.Close(s.Info().ID); perr != nil {
+		t.Fatal(perr)
+	}
+	select {
+	case <-run.exited:
+	default:
+		t.Error("the program is still there after its session was closed")
+	}
+	if took := time.Since(start); took > hangupLimit+closeLimit {
+		t.Errorf("closing took %v", took)
+	}
+}
+
+func TestCloseAfterExit(t *testing.T) {
+	m, _ := newManager(t)
+	s := startHelper(t, m, ptytest.Echo)
+	follow(t, s).waitFor("ready")
+	s.Input([]byte("exit\r"))
+	waitStatus(t, s, protocol.StatusExited)
+	start := time.Now()
+	if perr := m.Close(s.Info().ID); perr != nil {
+		t.Fatal(perr)
+	}
+	if took := time.Since(start); took >= hangupLimit {
+		t.Errorf("closing a session that is over took %v", took)
+	}
+}
+
+// A program can leave at once while one it started stays.
+func TestCloseEndsWhatTheProgramLeaves(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a console takes everyone in it along")
+	}
+	m, _ := newManager(t)
+	s, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{
+		"/bin/sh", "-c", `(trap "" HUP; echo ready; exec sleep 300) & wait`,
+	}})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	follow(t, s).waitFor("ready")
+	s.mu.Lock()
+	run := s.run
+	s.mu.Unlock()
+	if perr := m.Close(s.Info().ID); perr != nil {
+		t.Fatal(perr)
+	}
+	select {
+	case <-run.done:
+	default:
+		t.Error("the program is still there")
+	}
+	// The end of the output says that nobody holds the terminal any more.
+	select {
+	case <-ended(run):
+	case <-time.After(waitLimit):
+		t.Error("something still holds the terminal")
+	}
+}
+
+func TestOutputWaitsForAnOwner(t *testing.T) {
+	m, _ := newManager(t)
+	m.SetHold(time.Hour)
+
+	// Whoever takes the size answers what the program asked at its start.
+	s := startHelper(t, m, ptytest.AskCursor)
+	time.Sleep(300 * time.Millisecond)
+	if head := s.Log.Head(); head != 0 {
+		t.Fatalf("%d bytes were logged with nobody there", head)
+	}
+	since, perr := s.Resize("me", "c_1", 80, 24)
+	if perr != nil || since != 0 {
+		t.Errorf("the owner answers from %d on, %v", since, perr)
+	}
+	follow(t, s).waitFor("ready")
+
+	// A program that writes a lot is not waiting for an answer.
+	s = startHelper(t, m, ptytest.Echo)
+	s.Input([]byte(ptytest.FloodLine + "\r"))
+	follow(t, s).waitFor(ptytest.FloodDone)
+
+	// A program that is gone before anyone came has its output kept.
+	if runtime.GOOS != "windows" {
+		s, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{"/bin/echo", "short"}})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		follow(t, s).waitFor("short")
+	}
+
+	m.SetHold(100 * time.Millisecond)
+	follow(t, startHelper(t, m, ptytest.Echo)).waitFor("ready")
+}
+
+func TestRepaint(t *testing.T) {
+	m, _ := newManager(t)
+	s := startHelper(t, m, ptytest.Echo)
+	out := follow(t, s)
+	out.waitFor("ready")
+
+	sizes := func() (rows []uint16) {
+		cursor := s.Log.Open(nil, nil).Cursor
+		for {
+			item, ok := s.Log.Next(&cursor, nil, 1<<16)
+			if !ok {
+				return rows
+			}
+			if item.Kind == termlog.Resize {
+				rows = append(rows, item.Rows)
+			}
+		}
+	}
+	s.Repaint()
+	if got := sizes(); len(got) != 0 {
+		t.Errorf("a program that is not full-screen was resized to %v", got)
+	}
+	s.Input([]byte(ptytest.AltScreenLine + "\r"))
+	out.waitFor(ptytest.AltScreen)
+	s.Repaint()
+	// Without output in between, the two are one entry in the log.
+	if got := sizes(); len(got) == 0 || got[len(got)-1] != 24 {
+		t.Errorf("a full-screen program saw the sizes %v", got)
+	}
+	if info := s.Info(); info.Rows != 24 || info.Cols != 80 {
+		t.Errorf("the session is left at %dx%d", info.Cols, info.Rows)
+	}
+}
+
+// A program that says something and is gone at once is often one that could
+// not start, and what it said is why.
+func TestShortPrograms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("there is no program this short")
+	}
+	m, _ := newManager(t)
+	const rounds = 40
+	lost := 0
+	for i := range rounds {
+		// In two pieces, because the second can go missing where the first
+		// does not.
+		n := strconv.Itoa(i)
+		s, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{
+			"/bin/sh", "-c", "echo first-" + n + "; echo second-" + n,
+		}})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		waitStatus(t, s, protocol.StatusExited)
+		if text := logged(s); !strings.Contains(text, "first-"+n) || !strings.Contains(text, "second-"+n) {
+			lost++
+		}
+		m.Close(s.Info().ID)
+	}
+	if lost > 0 {
+		t.Errorf("the output of %d of %d programs is lost", lost, rounds)
+	}
+}
+
+// logged returns everything in a session's log.
+func logged(s *Session) string {
+	var text strings.Builder
+	cursor := s.Log.Open(nil, nil).Cursor
+	for {
+		item, ok := s.Log.Next(&cursor, nil, 1<<16)
+		if !ok {
+			return text.String()
+		}
+		text.Write(item.Data)
+	}
+}
+
+// What a program leaves behind on the terminal does not make it run on.
+func TestProgramLeavesSomethingBehind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a console takes everyone in it along")
+	}
+	m, _ := newManager(t)
+	s, perr := m.Create(protocol.SessionCreateParams{Cwd: workDir, Cols: 80, Rows: 24, Command: []string{
+		"/bin/sh", "-c", `trap "" HUP; sleep 30 & echo ready`,
+	}})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	start := time.Now()
+	waitStatus(t, s, protocol.StatusExited)
+	if took := time.Since(start); took > waitLimit/2 {
+		t.Errorf("it was over after %v", took)
+	}
+	if text := logged(s); !strings.Contains(text, "ready") {
+		t.Errorf("the log holds %q", text)
+	}
+	if _, perr := m.Restart(protocol.SessionRestartParams{SessionID: s.Info().ID}); perr != nil {
+		t.Errorf("restarting it: %v", perr)
+	}
+}
+
+// ended returns a channel that is closed when nobody uses the terminal any
+// more.
+func ended(run *process) <-chan struct{} {
+	end := make(chan struct{})
+	go func() {
+		defer close(end)
+		for range run.output {
+		}
+	}()
+	return end
 }

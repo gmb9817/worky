@@ -6,12 +6,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 	"github.com/sirin-interact/worky/daemon/internal/termlog"
+	"github.com/sirin-interact/worky/daemon/internal/userenv"
 )
 
 const (
@@ -31,24 +35,52 @@ const (
 	primaryDAReply = "\x1b[?1;2c"
 
 	// After the process exits, the PTY is closed once it has been quiet for
-	// drainQuiet, or after drainLimit at the latest.
-	drainQuiet = 50 * time.Millisecond
+	// drainQuiet, or after drainLimit at the latest. Off Windows its end is
+	// seen, unless something the process left behind still holds it.
 	drainLimit = 2 * time.Second
 
-	// How long closing a session waits for its process to be gone.
-	closeLimit = 3 * time.Second
+	// How long a process gets to end by itself when its session is closed.
+	// An agent may want to save something first.
+	hangupLimit = 2 * time.Second
+
+	// How long closing a session waits for its process to be gone after it
+	// was killed. Windows gives those it ran 5 seconds of their own.
+	closeLimit = 6 * time.Second
 
 	// How long closing a PTY waits for a write to it that is still going on.
 	writeLimit = time.Second
+
+	// How long a change of the worktrees waits for the sessions to be matched
+	// to them.
+	relocateWait = 2 * time.Second
+
+	// How long a program gets to notice the first of the two changes of size
+	// that make it draw its screen again.
+	repaintLimit = 400 * time.Millisecond
+
+	// The most output that is held back. A program that writes this much does
+	// not wait for an answer.
+	maxHeld = 1 << 20
+
+	// The variables a session's program finds the daemon by. See Report.
+	envReport = "WORKY_REPORT"
+	envDaemon = "WORKYD"
 )
 
 // Manager owns every session of a daemon.
 type Manager struct {
 	logOptions termlog.Options
 
-	// placeMu is held while sessions are matched to worktrees, so the last
-	// match made is the one that stands. It is taken before emitMu.
+	// Where the sessions are kept between runs. See store.go.
+	file      string
+	saveMu    sync.Mutex  // held while the file is written
+	frozen    bool        // guarded by saveMu
+	saveTimer *time.Timer // guarded by mu, set while a save is waiting
+
+	// placeMu is held while sessions are listed and given their worktrees, so
+	// the last match made is the one that stands. It is taken before emitMu.
 	placeMu sync.Mutex
+	placing uint64 // counts the calls of Relocate, guarded by placeMu
 
 	// emitMu is held while an event is sent, so subscribers get events in the
 	// order things happened.
@@ -57,17 +89,35 @@ type Manager struct {
 	mu         sync.Mutex
 	sessions   map[string]*Session
 	order      []*Session
+	closing    map[*Session]struct{} // no longer listed, and not gone yet
+	stopping   bool                  // set by Shutdown
 	subs       map[uint64]func(event string, data any)
 	nextSub    uint64
 	worktreeOf func(path string) string
+	onTitle    func(worktree, title string)
+	reportURL  string
+	executable string
+	env        Environment
+	hold       time.Duration
+}
+
+// Environment sees to the environment that programs inherit from this
+// process.
+type Environment interface {
+	// Touch is called before a program is started.
+	Touch()
+	// Update is called when a program was not found. It may have been
+	// installed a moment ago.
+	Update()
 }
 
 // NewManager returns a Manager with no sessions. logOptions sets how much
-// output each session keeps; its size fields are ignored.
+// output each session keeps; its size and start fields are ignored.
 func NewManager(logOptions termlog.Options) *Manager {
 	return &Manager{
 		logOptions: logOptions,
 		sessions:   make(map[string]*Session),
+		closing:    make(map[*Session]struct{}),
 		subs:       make(map[uint64]func(string, any)),
 	}
 }
@@ -124,7 +174,41 @@ func (m *Manager) SetWorktreeOf(fn func(path string) string) {
 	m.worktreeOf = fn
 }
 
-// place returns the worktree a directory is in. The caller holds placeMu.
+// OnTitle sets a function to call when the program of a session in a worktree
+// says what it is working on. fn runs in a goroutine of its own.
+func (m *Manager) OnTitle(fn func(worktree, title string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onTitle = fn
+}
+
+// SetReporting tells the programs of new sessions how to reach Report: a URL
+// to which the session's key is added, and the daemon's own executable.
+func (m *Manager) SetReporting(url, executable string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reportURL, m.executable = url, executable
+}
+
+// SetEnvironment sets what sees to the environment of the programs.
+func (m *Manager) SetEnvironment(env Environment) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.env = env
+}
+
+// SetHold sets how long the output of a new session is held back while no
+// client has taken the size. A program that asks the terminal something at
+// its start, such as where the cursor is, is then answered by the client that
+// created the session. It would go unanswered if it was read before.
+func (m *Manager) SetHold(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hold = d
+}
+
+// place returns the worktree a directory is in. That takes as long as the
+// drive the directory is on.
 func (m *Manager) place(cwd string) *string {
 	m.mu.Lock()
 	fn := m.worktreeOf
@@ -139,46 +223,93 @@ func (m *Manager) place(cwd string) *string {
 }
 
 // Relocate matches every session to its worktree again. It is called when
-// the set of worktrees has changed.
+// the set of worktrees has changed. A session in a directory that does not
+// answer is left for later.
 func (m *Manager) Relocate() {
 	m.placeMu.Lock()
-	defer m.placeMu.Unlock()
+	m.placing++
+	turn := m.placing
+	sessions := m.all()
+	m.placeMu.Unlock()
 
-	m.mu.Lock()
-	sessions := append([]*Session(nil), m.order...)
-	m.mu.Unlock()
-	for _, s := range sessions {
-		worktree := m.place(s.Info().Cwd)
-		s.mu.Lock()
-		old := s.info.Worktree
-		changed := (old == nil) != (worktree == nil) || (old != nil && *old != *worktree)
-		if changed {
-			s.info.Worktree = worktree
+	placed := make(chan struct{})
+	go func() {
+		defer close(placed)
+		var wg sync.WaitGroup
+		for _, s := range sessions {
+			wg.Go(func() { m.relocate(s, turn) })
 		}
-		s.mu.Unlock()
-		if changed {
-			m.emitUpdated(s)
-		}
+		wg.Wait()
+	}()
+	select {
+	case <-placed:
+	case <-time.After(relocateWait):
+		slog.Warn("the directories of some sessions do not answer")
+	}
+}
+
+// relocate matches one session to its worktree, unless the worktrees have
+// changed again since turn. The match made for that change is the right one.
+func (m *Manager) relocate(s *Session, turn uint64) {
+	worktree := m.place(s.Info().Cwd)
+	m.placeMu.Lock()
+	defer m.placeMu.Unlock()
+	if m.placing != turn {
+		return
+	}
+	s.mu.Lock()
+	old := s.info.Worktree
+	changed := (old == nil) != (worktree == nil) || (old != nil && *old != *worktree)
+	if changed {
+		s.info.Worktree = worktree
+	}
+	s.mu.Unlock()
+	if changed {
+		m.emitUpdated(s)
 	}
 }
 
 // InWorktree reports whether a session is in the worktree at path, spelled
-// as the worktree's entry has it.
-func (m *Manager) InWorktree(path string) bool {
-	for _, info := range m.List() {
-		if info.Worktree != nil && *info.Worktree == path {
-			return true
+// as the worktree's entry has it. within is asked about the directory of a
+// session that is in no known worktree. One that is being closed counts until
+// its program is gone.
+func (m *Manager) InWorktree(path string, within func(cwd string) bool) bool {
+	m.mu.Lock()
+	sessions := slices.AppendSeq(slices.Clone(m.order), maps.Keys(m.closing))
+	m.mu.Unlock()
+	return slices.ContainsFunc(sessions, func(s *Session) bool {
+		info := s.Info()
+		if info.Worktree == nil {
+			return within(info.Cwd)
 		}
+		return *info.Worktree == path
+	})
+}
+
+// WroteSince returns the sessions that were started or put out something
+// after t.
+func (m *Manager) WroteSince(t time.Time) []protocol.Session {
+	var out []protocol.Session
+	for _, s := range m.all() {
+		s.mu.Lock()
+		if s.run != nil && s.run.wroteAt().After(t) {
+			out = append(out, s.info)
+		}
+		s.mu.Unlock()
 	}
-	return false
+	return out
+}
+
+// all returns every session, oldest first.
+func (m *Manager) all() []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]*Session(nil), m.order...)
 }
 
 // List returns every session, oldest first.
 func (m *Manager) List() []protocol.Session {
-	m.mu.Lock()
-	sessions := append([]*Session(nil), m.order...)
-	m.mu.Unlock()
-
+	sessions := m.all()
 	out := make([]protocol.Session, len(sessions))
 	for i, s := range sessions {
 		out[i] = s.Info()
@@ -202,6 +333,14 @@ func protocolError(code protocol.ErrorCode, format string, args ...any) *protoco
 	return &protocol.Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+// spec is what a session runs.
+type spec struct {
+	cwd     string
+	command []string // empty for the default shell
+	env     map[string]string
+	key     string // lets the program report about its session
+}
+
 // Create starts a process in a new PTY.
 func (m *Manager) Create(p protocol.SessionCreateParams) (*Session, *protocol.Error) {
 	if !validSize(p.Cols, p.Rows) {
@@ -211,37 +350,10 @@ func (m *Manager) Create(p protocol.SessionCreateParams) (*Session, *protocol.Er
 	if !filepath.IsAbs(p.Cwd) {
 		return nil, protocolError(protocol.ErrInvalidRequest, "cwd %q is not an absolute path", p.Cwd)
 	}
-	p.Cwd = filepath.Clean(p.Cwd)
-	if info, err := os.Stat(p.Cwd); err != nil || !info.IsDir() {
-		return nil, protocolError(protocol.ErrInvalidRequest, "cwd %q is not a directory", p.Cwd)
-	}
-
-	argv := p.Command
-	if len(argv) == 0 {
-		argv = defaultShell()
-	}
-	path, err := exec.LookPath(commandPath(argv[0], p.Cwd))
-	if err != nil {
-		return nil, protocolError(protocol.ErrSpawnFailed, "%v", err)
-	}
-
-	pty, err := xpty.NewPty(p.Cols, p.Rows)
-	if err != nil {
-		return nil, protocolError(protocol.ErrInternal, "open pty: %v", err)
-	}
-
-	cmd := exec.Command(path, argv[1:]...)
-	cmd.Dir = p.Cwd
-	cmd.Env = buildEnv(os.Environ(), p.Env)
-	cmd.SysProcAttr = sysProcAttr()
-	if err := pty.Start(cmd); err != nil {
-		_ = pty.Close()
-		return nil, protocolError(protocol.ErrSpawnFailed, "%v", err)
-	}
-	// The child has its own copy of the slave end. Dropping ours lets reads
-	// from the master end when the last process using the terminal is gone.
-	if unix, ok := pty.(*xpty.UnixPty); ok {
-		_ = unix.Slave().Close()
+	sp := spec{cwd: filepath.Clean(p.Cwd), command: p.Command, env: p.Env, key: newID("")}
+	run, argv, perr := m.launch(sp, p.Cols, p.Rows)
+	if perr != nil {
+		return nil, perr
 	}
 
 	name := p.Name
@@ -249,38 +361,32 @@ func (m *Manager) Create(p protocol.SessionCreateParams) (*Session, *protocol.Er
 		name = strings.TrimSuffix(filepath.Base(argv[0]), filepath.Ext(argv[0]))
 	}
 	logOptions := m.logOptions
-	logOptions.Cols, logOptions.Rows = uint16(p.Cols), uint16(p.Rows)
+	logOptions.Cols, logOptions.Rows, logOptions.Start = uint16(p.Cols), uint16(p.Rows), 0
 
 	// Held until the session is listed, so a change to the worktrees in the
 	// meantime does not pass it by.
 	m.placeMu.Lock()
 	defer m.placeMu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		mgr:    m,
-		Log:    termlog.New(logOptions),
-		pty:    pty,
-		cmd:    cmd,
-		cancel: cancel,
-		input:  make(chan []byte, 256),
-		done:   make(chan struct{}),
+		mgr:      m,
+		Log:      termlog.New(logOptions),
+		spec:     sp,
+		ended:    make(chan struct{}),
+		reserved: offsetReserve,
 		info: protocol.Session{
 			ID:        newID("s_"),
 			Name:      name,
-			Cwd:       p.Cwd,
-			Command:   argv,
-			Status:    protocol.StatusRunning,
+			Cwd:       sp.cwd,
 			Cols:      p.Cols,
 			Rows:      p.Rows,
-			Worktree:  m.place(p.Cwd),
+			Worktree:  m.place(sp.cwd),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		},
 	}
-	s.info.Activity = protocol.ActivityBusy
-	s.info.ActivityAt = s.info.CreatedAt
-	s.lastRead.Store(time.Now().UnixNano())
-	s.quiet = time.AfterFunc(idleAfter, s.goIdle)
+	s.mu.Lock()
+	s.begin(run, argv)
+	s.mu.Unlock()
 
 	// Held from before the session is listed, so its created event comes
 	// before any update, even if the process exits at once.
@@ -288,17 +394,144 @@ func (m *Manager) Create(p protocol.SessionCreateParams) (*Session, *protocol.Er
 	defer m.emitMu.Unlock()
 
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		s.mu.Lock()
+		s.closed = true
+		s.stopTimers()
+		s.mu.Unlock()
+		run.abandon()
+		return nil, protocolError(protocol.ErrInternal, "the daemon is about to end")
+	}
 	m.sessions[s.info.ID] = s
 	m.order = append(m.order, s)
 	m.mu.Unlock()
 
-	readDone := make(chan struct{})
-	go s.readLoop(readDone)
-	go s.writeLoop(ctx)
-	go s.waitLoop(ctx, readDone)
-
+	s.follow(run)
 	m.deliver(protocol.EventSessionCreated, protocol.SessionResult{Session: s.Info()})
+	m.saveSoon()
 	return s, nil
+}
+
+// Restart runs the command of a session that has exited again, or another one
+// in its place. The session's clients stay attached and see the new output.
+func (m *Manager) Restart(p protocol.SessionRestartParams) (*Session, *protocol.Error) {
+	s, ok := m.Get(p.SessionID)
+	if !ok {
+		return nil, protocolError(protocol.ErrNotFound, "no session %q", p.SessionID)
+	}
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+
+	s.mu.Lock()
+	status, sp, cols, rows := s.info.Status, s.spec, s.info.Cols, s.info.Rows
+	s.mu.Unlock()
+	if status != protocol.StatusExited {
+		return nil, protocolError(protocol.ErrInvalidRequest, "the session is still running")
+	}
+	if len(p.Command) > 0 {
+		sp.command = p.Command
+	}
+	sp.key = newID("")
+	run, argv, perr := m.launch(sp, cols, rows)
+	if perr != nil {
+		return nil, perr
+	}
+
+	// Held so that no change of size falls between the new process and the
+	// log that is laid out for it.
+	s.sizeMu.Lock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.sizeMu.Unlock()
+		go run.abandon()
+		return nil, protocolError(protocol.ErrNotFound, "no session %q", p.SessionID)
+	}
+	if s.info.Cols != cols || s.info.Rows != rows {
+		run.resize(s.info.ID, s.info.Cols, s.info.Rows)
+	}
+	s.Log.Restart()
+	s.spec = sp
+	s.begin(run, argv)
+	s.mu.Unlock()
+	s.sizeMu.Unlock()
+
+	s.follow(run)
+	m.emitUpdated(s)
+	m.saveSoon()
+	return s, nil
+}
+
+// launch starts a process in a new PTY. Nothing reads its output yet. argv is
+// the command it runs.
+func (m *Manager) launch(sp spec, cols, rows int) (run *process, argv []string, perr *protocol.Error) {
+	if info, err := os.Stat(sp.cwd); err != nil || !info.IsDir() {
+		return nil, nil, protocolError(protocol.ErrInvalidRequest, "cwd %q is not a directory", sp.cwd)
+	}
+	m.mu.Lock()
+	env, hold := m.env, m.hold
+	m.mu.Unlock()
+	if env != nil {
+		env.Touch()
+	}
+	argv = sp.command
+	if len(argv) == 0 {
+		argv = defaultShell()
+	}
+	path, err := exec.LookPath(commandPath(argv[0], sp.cwd))
+	if errors.Is(err, exec.ErrNotFound) && env != nil {
+		env.Update()
+		path, err = exec.LookPath(commandPath(argv[0], sp.cwd))
+	}
+	if err != nil {
+		return nil, nil, protocolError(protocol.ErrSpawnFailed, "%v", err)
+	}
+
+	pty, err := xpty.NewPty(cols, rows)
+	if err != nil {
+		return nil, nil, protocolError(protocol.ErrInternal, "open pty: %v", err)
+	}
+
+	cmd := exec.Command(path, argv[1:]...)
+	cmd.Dir = sp.cwd
+	cmd.Env = buildEnv(os.Environ(), sp.env, m.reportEnv(sp.key))
+	cmd.SysProcAttr = sysProcAttr()
+	run = &process{
+		pty:    pty,
+		output: make(chan []byte, 32),
+		over:   make(chan struct{}),
+		cmd:    cmd,
+		input:  make(chan []byte, 256),
+		hold:   hold,
+		exited: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	run.ctx, run.cancel = context.WithCancel(context.Background())
+	// Reading begins before there is something to read, and goes on whatever
+	// becomes of it. macOS throws away what a program put out and nobody read
+	// when the program is gone, which can be at once.
+	reading := make(chan struct{})
+	go run.read(reading)
+	<-reading
+	if err := pty.Start(cmd); err != nil {
+		run.cancel()
+		close(run.over)
+		_ = pty.Close()
+		return nil, nil, protocolError(protocol.ErrSpawnFailed, "%v", err)
+	}
+	return run, argv, nil
+}
+
+// reportEnv returns the variables that let a program report about the session
+// with the given key.
+func (m *Manager) reportEnv(key string) map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.reportURL == "" {
+		return nil
+	}
+	return map[string]string{envReport: m.reportURL + key, envDaemon: m.executable}
 }
 
 // commandPath returns what to look up to find the program called name. A
@@ -311,7 +544,8 @@ func commandPath(name, cwd string) string {
 	return filepath.Join(cwd, name)
 }
 
-// Close ends a session and forgets it.
+// Close ends a session and forgets it. It returns once the program is gone,
+// which can take a few seconds.
 func (m *Manager) Close(id string) *protocol.Error {
 	m.mu.Lock()
 	s, ok := m.sessions[id]
@@ -323,6 +557,7 @@ func (m *Manager) Close(id string) *protocol.Error {
 				break
 			}
 		}
+		m.closing[s] = struct{}{}
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -330,36 +565,62 @@ func (m *Manager) Close(id string) *protocol.Error {
 	}
 
 	s.close()
+	m.mu.Lock()
+	delete(m.closing, s)
+	m.mu.Unlock()
 	m.emitMu.Lock()
 	m.deliver(protocol.EventSessionClosed, protocol.SessionIDParams{SessionID: id})
 	m.emitMu.Unlock()
+	m.saveSoon()
 	return nil
 }
 
-// Shutdown ends every session.
+// Shutdown ends every session's process. The sessions stay in the file, for
+// the next Open.
 func (m *Manager) Shutdown() {
-	for _, info := range m.List() {
-		m.Close(info.ID)
+	// First, so that every session there is gets into the file.
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
+	m.freeze()
+	m.mu.Lock()
+	sessions := slices.AppendSeq(slices.Clone(m.order), maps.Keys(m.closing))
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		wg.Go(s.close)
 	}
+	wg.Wait()
 }
 
-// Session is one process running in a PTY.
-type Session struct {
-	// Log holds the session's output.
-	Log *termlog.Log
+// begun is what times are counted from that must not jump when someone sets
+// the clock.
+var begun = time.Now()
 
-	mgr    *Manager
+// wrote notes that the process put something out just now.
+func (r *process) wrote() { r.lastRead.Store(int64(time.Since(begun))) }
+
+// wroteAt returns when the process last put something out.
+func (r *process) wroteAt() time.Time { return begun.Add(time.Duration(r.lastRead.Load())) }
+
+// process is one run of a session's command, in a PTY of its own.
+type process struct {
 	pty    xpty.Pty
+	output chan []byte   // what was read from the PTY, closed at its end
+	over   chan struct{} // closed when nobody waits for output any more
 	cmd    *exec.Cmd
+	ctx    context.Context
 	cancel context.CancelFunc
 	input  chan []byte
-	done   chan struct{} // closed when the process is gone and its output is logged
+	hold   time.Duration // see SetHold
+	exited chan struct{} // closed when the process is gone
+	done   chan struct{} // closed when its output is logged as well
 
-	lastRead atomic.Int64 // unix nanoseconds
+	// held is set when the terminal was still in use after the process was
+	// gone. It is not to be read before done.
+	held bool
 
-	// sizeMu is held while a size change is applied, so sizes reach the log
-	// and the PTY in the order they were set.
-	sizeMu sync.Mutex
+	lastRead atomic.Int64 // when it last put something out, as the time since begun
 
 	// ptyMu keeps the PTY from being closed while it is written to or
 	// resized, and from being used after it is closed.
@@ -370,19 +631,83 @@ type Session struct {
 	// the middle of a resize.
 	ptyGone  atomic.Bool
 	resizeMu sync.Mutex
+}
+
+// Session is a command running in a PTY, and what is left of it when the
+// command is done.
+type Session struct {
+	// Log holds the session's output.
+	Log *termlog.Log
+
+	mgr *Manager
+
+	// restartMu is held while the command is started again.
+	restartMu sync.Mutex
+
+	// sizeMu is held while a size change is applied, so sizes reach the log
+	// and the PTY in the order they were set.
+	sizeMu sync.Mutex
 
 	mu    sync.Mutex
 	info  protocol.Session
-	owner any // key of the size owner, nil when there is none
+	spec  spec
+	run   *process // the last run, nil when there was none since the daemon started
+	owner any      // key of the size owner, nil when there is none
 	// ownerSince is where the log ended when owner took the size. The daemon
 	// answered the queries before it itself.
 	ownerSince uint64
 	closed     bool
+	ended      chan struct{} // closed when close is through
+
+	reported time.Time // when the program last reported a state
 
 	// What the output says about the session. See activity.go.
 	scan       titleScanner
 	quiet      *time.Timer // fires when the output has stopped
 	titleTimer *time.Timer // set while a title change is waiting to be reported
+
+	// Output that waits for a client to take the size. See SetHold.
+	holding   bool
+	held      []byte
+	holdTimer *time.Timer
+
+	task string // what the title last said the program works on
+
+	// reserved is an offset the log has not reached. See store.go.
+	reserved uint64
+}
+
+// begin makes run the session's process. The caller holds s.mu.
+func (s *Session) begin(run *process, argv []string) {
+	s.run = run
+	s.info.Command = argv
+	s.info.Status, s.info.ExitCode = protocol.StatusRunning, nil
+	s.info.State, s.info.StateAt, s.info.Model = nil, nil, ""
+	s.info.Title = ""
+	s.scan, s.task = titleScanner{}, ""
+	s.setActivity(protocol.ActivityBusy)
+	run.wrote()
+	s.stopTimers()
+	s.quiet = time.AfterFunc(idleAfter, s.goIdle)
+	if s.holding = s.owner == nil && run.hold > 0; s.holding {
+		s.holdTimer = time.AfterFunc(run.hold, func() {
+			s.mu.Lock()
+			var e effects
+			if s.run == run {
+				e = s.unhold()
+			}
+			s.mu.Unlock()
+			s.apply(e)
+		})
+	}
+}
+
+// follow starts to carry a process's output and input.
+func (s *Session) follow(run *process) {
+	readDone := make(chan struct{})
+	go s.readLoop(run, readDone)
+	go run.writeLoop()
+	go s.waitLoop(run, readDone)
 }
 
 // Info returns a snapshot of the session.
@@ -399,27 +724,20 @@ func (s *Session) Closed() bool {
 	return s.closed
 }
 
-func (s *Session) readLoop(done chan<- struct{}) {
-	defer close(done)
+// read passes on what the PTY gives. A read cannot be broken off while
+// something holds on to the terminal, so this can outlast the process.
+func (r *process) read(reading chan<- struct{}) {
+	defer close(r.output)
 	buf := make([]byte, 32<<10)
+	close(reading)
 	for {
-		n, err := s.pty.Read(buf)
+		n, err := r.pty.Read(buf)
 		if n > 0 {
-			s.lastRead.Store(time.Now().UnixNano())
-			// Under the lock, so a client that takes the size meanwhile
-			// knows exactly which queries were left for it.
-			s.mu.Lock()
-			queries := s.Log.Write(buf[:n])
-			unowned := s.owner == nil
-			activityChanged := s.observe(buf[:n])
-			s.mu.Unlock()
-			if activityChanged {
-				s.mgr.emitUpdated(s)
-			}
-			// Some programs wait for this answer before they start, and
-			// without a size owner no client will send it.
-			if queries > 0 && unowned {
-				s.Input([]byte(strings.Repeat(primaryDAReply, queries)))
+			r.wrote()
+			select {
+			case r.output <- slices.Clone(buf[:n]):
+			case <-r.over:
+				return
 			}
 		}
 		if err != nil {
@@ -428,22 +746,120 @@ func (s *Session) readLoop(done chan<- struct{}) {
 	}
 }
 
+// readLoop logs what the process puts out, until the end of that or until
+// nobody waits for more.
+func (s *Session) readLoop(run *process, done chan<- struct{}) {
+	defer close(done)
+	defer func() {
+		s.mu.Lock()
+		e := s.unhold()
+		s.mu.Unlock()
+		s.apply(e)
+	}()
+	for {
+		var p []byte
+		var more bool
+		select {
+		case p, more = <-run.output:
+		case <-run.over:
+			// What was read already still counts.
+			select {
+			case p, more = <-run.output:
+			default:
+			}
+		}
+		if !more {
+			return
+		}
+		// Under the lock, so a client that takes the size meanwhile knows
+		// exactly which queries were left for it.
+		s.mu.Lock()
+		e := s.take(p)
+		s.mu.Unlock()
+		s.apply(e)
+	}
+}
+
+// effects is what is left to do after output was taken, without the lock.
+type effects struct {
+	answers int  // queries for the daemon to answer
+	active  bool // the session's activity changed
+	reserve bool // the file has to be written before more output comes
+}
+
+func (e *effects) add(more effects) {
+	e.answers += more.answers
+	e.active = e.active || more.active
+	e.reserve = e.reserve || more.reserve
+}
+
+// take logs output, or keeps it while it is held back. It is read in any
+// case: macOS throws away what nobody read when a program ends. The caller
+// holds s.mu.
+func (s *Session) take(p []byte) (e effects) {
+	if s.holding && len(s.held)+len(p) <= maxHeld {
+		s.held = append(s.held, p...)
+		return e
+	}
+	e = s.unhold()
+	e.add(s.log(p))
+	return e
+}
+
+// unhold logs what was held back, and ends that. The caller holds s.mu.
+func (s *Session) unhold() (e effects) {
+	if !s.holding {
+		return e
+	}
+	s.holdTimer.Stop()
+	if held := s.held; len(held) > 0 {
+		e = s.log(held)
+	}
+	s.holding, s.held = false, nil
+	return e
+}
+
+// log adds output to the log. The caller holds s.mu.
+func (s *Session) log(p []byte) (e effects) {
+	queries := s.Log.Write(p)
+	if s.owner == nil {
+		e.answers = queries
+	}
+	e.active = s.observe(p)
+	e.reserve = s.reserveOffsets()
+	return e
+}
+
+func (s *Session) apply(e effects) {
+	if e.reserve {
+		s.mgr.save()
+	}
+	if e.active {
+		s.mgr.emitUpdated(s)
+	}
+	// Some programs wait for this answer before they start, and without a
+	// size owner no client will send it.
+	if e.answers > 0 {
+		s.Input([]byte(strings.Repeat(primaryDAReply, e.answers)))
+	}
+}
+
 // writeLoop writes queued input to the PTY. A process that stops reading
 // blocks only this goroutine.
-func (s *Session) writeLoop(ctx context.Context) {
+func (r *process) writeLoop() {
 	for {
 		select {
-		case <-ctx.Done():
+		case <-r.ctx.Done():
 			return
-		case p := <-s.input:
-			s.ptyMu.RLock()
+		case p := <-r.input:
+			r.ptyMu.RLock()
 			var err error
-			if s.ptyClosed || s.ptyGone.Load() {
+			if r.ptyClosed || r.ptyGone.Load() {
 				err = os.ErrClosed
 			} else {
-				_, err = s.pty.Write(p)
+				_, err = r.pty.Write(p)
 			}
-			s.ptyMu.RUnlock()
+			r.ptyMu.RUnlock()
 			if err != nil {
 				return
 			}
@@ -451,33 +867,101 @@ func (s *Session) writeLoop(ctx context.Context) {
 	}
 }
 
+// resize changes the size of the PTY, if it is still open.
+func (r *process) resize(session string, cols, rows int) {
+	r.ptyMu.RLock()
+	defer r.ptyMu.RUnlock()
+	r.resizeMu.Lock()
+	defer r.resizeMu.Unlock()
+	if r.ptyClosed || r.ptyGone.Load() {
+		return
+	}
+	if err := r.pty.Resize(cols, rows); err != nil {
+		slog.Warn("resize pty", "session", session, "err", err)
+	}
+}
+
+// end takes the terminal away from the process, as closing a terminal's
+// window does, and kills it when it does not leave. The same goes for those
+// it runs in its group, which can be what holds on to the terminal.
+func (r *process) end() {
+	over := false
+	select {
+	case <-r.exited:
+		// Its id may be another process's by now.
+		over = true
+	default:
+		hangup(r.cmd.Process)
+	}
+	// Beside the wait, because on Windows this can last until the process is
+	// gone.
+	go r.closePty()
+	limit := time.After(hangupLimit)
+	select {
+	case <-r.done:
+		if r.held && !over {
+			<-limit
+			kill(r.cmd.Process)
+		}
+	case <-limit:
+		if !over {
+			kill(r.cmd.Process)
+		}
+	}
+	r.cancel()
+}
+
+// abandon ends a process that nothing follows yet.
+func (r *process) abandon() {
+	r.cancel()
+	_ = r.cmd.Process.Kill()
+	// Closing a console on Windows can wait for its output to be read.
+	go func() {
+		for range r.output {
+		}
+	}()
+	r.closePty()
+	_ = xpty.WaitProcess(context.Background(), r.cmd)
+}
+
+// dropSlave closes this process's copy of the slave end. A console has none.
+func (r *process) dropSlave() {
+	if unix, ok := r.pty.(*xpty.UnixPty); ok {
+		_ = unix.Slave().Close()
+	}
+}
+
 // closePty closes the PTY once nothing is using it.
-func (s *Session) closePty() {
+func (r *process) closePty() {
 	deadline := time.Now().Add(writeLimit)
-	for !s.ptyMu.TryLock() {
+	for !r.ptyMu.TryLock() {
 		if time.Now().After(deadline) {
 			// A write is stuck on a program that reads nothing. Closing the
 			// PTY is what ends that write.
-			s.resizeMu.Lock()
-			s.ptyGone.Store(true)
-			_ = s.pty.Close()
-			s.resizeMu.Unlock()
-			s.ptyMu.Lock()
+			r.resizeMu.Lock()
+			r.ptyGone.Store(true)
+			_ = r.pty.Close()
+			r.resizeMu.Unlock()
+			r.ptyMu.Lock()
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	defer s.ptyMu.Unlock()
-	if !s.ptyClosed {
-		s.ptyClosed = true
-		if !s.ptyGone.Load() {
-			_ = s.pty.Close()
+	defer r.ptyMu.Unlock()
+	if !r.ptyClosed {
+		r.ptyClosed = true
+		if !r.ptyGone.Load() {
+			_ = r.pty.Close()
 		}
 	}
 }
 
-func (s *Session) waitLoop(ctx context.Context, readDone <-chan struct{}) {
-	_ = xpty.WaitProcess(ctx, s.cmd)
+func (s *Session) waitLoop(run *process, readDone <-chan struct{}) {
+	_ = xpty.WaitProcess(run.ctx, run.cmd)
+	close(run.exited)
+	// The process had its own copy of the slave end. Without ours, reading
+	// ends when the last one that uses the terminal is gone.
+	run.dropSlave()
 
 	// Let the last output arrive before closing the PTY under the reader.
 	// Quiet counts from the exit: a program that was silent before its last
@@ -486,24 +970,37 @@ func (s *Session) waitLoop(ctx context.Context, readDone <-chan struct{}) {
 	deadline := exited.Add(drainLimit)
 drain:
 	for time.Now().Before(deadline) {
-		last := time.Unix(0, s.lastRead.Load())
+		last := run.wroteAt()
 		if last.Before(exited) {
 			last = exited
 		}
-		quiet := time.Since(last)
-		if quiet >= drainQuiet {
+		// Output that waits to be logged is no silence.
+		left := drainQuiet - time.Since(last)
+		if len(run.output) > 0 {
+			left = max(left, 10*time.Millisecond)
+		}
+		if left <= 0 {
 			break
 		}
 		select {
 		case <-readDone:
 			break drain
-		case <-time.After(drainQuiet - quiet):
+		case <-time.After(left):
 		}
 	}
-	s.closePty()
+	select {
+	case <-readDone:
+	default:
+		run.held = seesEnd
+	}
+	run.closePty()
+	if !seesEnd {
+		<-readDone // which the closed console sees to, after its last words
+	}
+	close(run.over)
 	<-readDone
-	s.cancel()
-	close(s.done)
+	run.cancel()
+	close(run.done)
 
 	s.mu.Lock()
 	if s.closed {
@@ -511,10 +1008,11 @@ drain:
 		return
 	}
 	s.info.Status = protocol.StatusExited
+	s.info.State, s.info.StateAt = nil, nil
 	if s.info.Activity != protocol.ActivityIdle {
 		s.setActivity(protocol.ActivityIdle)
 	}
-	if state := s.cmd.ProcessState; state != nil {
+	if state := run.cmd.ProcessState; state != nil {
 		code := state.ExitCode()
 		s.info.ExitCode = &code
 	}
@@ -522,29 +1020,33 @@ drain:
 
 	s.Log.Wake()
 	s.mgr.emitUpdated(s)
+	s.mgr.saveSoon()
 }
 
+// close ends the session's process and returns when it is gone. Another call
+// waits for the first.
 func (s *Session) close() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		<-s.ended
 		return
 	}
+	defer close(s.ended)
 	s.closed = true
 	s.stopTimers()
+	id, run := s.info.ID, s.run
 	s.mu.Unlock()
 
-	s.cancel()
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
-	s.closePty()
-	// Callers go on to delete the directory the process ran in, which fails
-	// on Windows while the process still exists.
-	select {
-	case <-s.done:
-	case <-time.After(closeLimit):
-		slog.Warn("session process did not exit in time", "session", s.info.ID)
+	if run != nil {
+		run.end()
+		// Callers go on to delete the directory the process ran in, which
+		// fails on Windows while the process still exists.
+		select {
+		case <-run.done:
+		case <-time.After(closeLimit):
+			slog.Warn("session process did not exit in time", "session", id)
+		}
 	}
 	s.Log.Wake()
 }
@@ -557,12 +1059,13 @@ func (s *Session) Input(p []byte) {
 	}
 	s.mu.Lock()
 	live := !s.closed && s.info.Status == protocol.StatusRunning
+	run := s.run
 	s.mu.Unlock()
 	if !live {
 		return
 	}
 	select {
-	case s.input <- append([]byte(nil), p...):
+	case run.input <- append([]byte(nil), p...):
 	default:
 		slog.Warn("dropping input for a session that is not reading", "session", s.info.ID)
 	}
@@ -592,35 +1095,67 @@ func (s *Session) Resize(key any, clientID string, cols, rows int) (since uint64
 	}
 	sizeChanged := s.info.Cols != cols || s.info.Rows != rows
 	ownerChanged := s.owner != key
+	var held effects
 	if ownerChanged {
 		s.owner = key
 		s.ownerSince = s.Log.Head()
+		held = s.unhold()
 	}
 	since = s.ownerSince
 	s.info.SizeOwner = &clientID
 	s.info.Cols, s.info.Rows = cols, rows
+	run := s.run
 	s.mu.Unlock()
 
 	if sizeChanged {
 		// The log hears first, so what the program draws in answer to its new
 		// size is laid out at that size.
 		s.Log.Resize(uint16(cols), uint16(rows))
-		s.ptyMu.RLock()
-		s.resizeMu.Lock()
-		if !s.ptyClosed && !s.ptyGone.Load() {
-			if err := s.pty.Resize(cols, rows); err != nil {
-				slog.Warn("resize pty", "session", s.info.ID, "err", err)
-			}
+		if run != nil {
+			run.resize(s.info.ID, cols, rows)
 		}
-		s.resizeMu.Unlock()
-		s.ptyMu.RUnlock()
 	}
 	s.sizeMu.Unlock()
 
+	s.apply(held)
 	if sizeChanged || ownerChanged {
 		s.mgr.emitUpdated(s)
 	}
 	return since, nil
+}
+
+// Repaint makes a full-screen program draw its screen again. A client whose
+// stream began partway through knows the program's modes, and not what was on
+// the screen. Programs draw everything when their size changes, and only then,
+// so it changes for a moment.
+func (s *Session) Repaint() {
+	if !s.Log.AltScreen() || !s.shape(-1) {
+		return
+	}
+	// A program that is busy could take two changes at once for none. It has
+	// noticed the first one when it draws.
+	head := s.Log.Head()
+	for deadline := time.Now().Add(repaintLimit); s.Log.Head() == head && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.shape(0)
+}
+
+// shape sets the terminal to the session's size with some rows more. It
+// reports whether there is a program that sees that.
+func (s *Session) shape(more int) bool {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.mu.Lock()
+	live := !s.closed && s.info.Status == protocol.StatusRunning
+	id, run, cols, rows := s.info.ID, s.run, s.info.Cols, s.info.Rows+more
+	s.mu.Unlock()
+	if !live || rows < 1 {
+		return false
+	}
+	s.Log.Resize(uint16(cols), uint16(rows))
+	run.resize(id, cols, rows)
+	return true
 }
 
 // Release gives up size ownership if key holds it.
@@ -648,6 +1183,7 @@ func (s *Session) Rename(name string) {
 	s.mu.Unlock()
 
 	s.mgr.emitUpdated(s)
+	s.mgr.saveSoon()
 }
 
 func newID(prefix string) string {
@@ -669,20 +1205,16 @@ func defaultShell() []string {
 				return []string{name}
 			}
 		}
-		if comspec := os.Getenv("COMSPEC"); comspec != "" {
-			return []string{comspec}
-		}
-		return []string{"cmd.exe"}
 	}
-	if shell := os.Getenv("SHELL"); shell != "" {
-		return []string{shell}
-	}
-	return []string{"/bin/sh"}
+	return []string{userenv.Shell()}
 }
 
-// buildEnv returns base with extra applied on top, one entry per variable.
-// Off Windows it also describes the terminal the clients emulate.
-func buildEnv(base []string, extra map[string]string) []string {
+// utf8Locale is the name of a UTF-8 locale that is always there.
+var utf8Locale = map[bool]string{true: "UTF-8", false: "C.UTF-8"}[runtime.GOOS == "darwin"]
+
+// buildEnv returns base with each of extra applied on top, one entry per
+// variable. Off Windows it also describes the terminal the clients emulate.
+func buildEnv(base []string, extra ...map[string]string) []string {
 	fold := func(key string) string { return key }
 	if runtime.GOOS == "windows" {
 		fold = strings.ToUpper // names are case-insensitive there
@@ -709,8 +1241,18 @@ func buildEnv(base []string, extra map[string]string) []string {
 		set("TERM", "xterm-256color")
 		set("COLORTERM", "truecolor")
 	}
-	for key, value := range extra {
-		set(key, value)
+	for _, vars := range extra {
+		for key, value := range vars {
+			set(key, value)
+		}
+	}
+	// Without one of these, programs take text for ASCII. A terminal sets
+	// them where the system does not.
+	if runtime.GOOS != "windows" && !slices.ContainsFunc([]string{"LC_ALL", "LC_CTYPE", "LANG"}, func(name string) bool {
+		i, ok := index[name]
+		return ok && env[i] != name+"="
+	}) {
+		set("LC_CTYPE", utf8Locale)
 	}
 	return env
 }

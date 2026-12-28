@@ -2,33 +2,42 @@ package project
 
 import (
 	"bytes"
+	"encoding/json"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 )
 
-// How long a commit may take. Hooks run inside it.
-const commitLimit = 2 * time.Minute
+var statusArgs = []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"}
+
+// Root returns the root of the worktree that path is in.
+func Root(path string) (string, *protocol.Error) {
+	path, perr := absolute(path)
+	if perr != nil {
+		return "", perr
+	}
+	root, err := git(queryLimit, path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", protocolError(err)
+	}
+	return filepath.Clean(filepath.FromSlash(strings.TrimSpace(root))), nil
+}
 
 // Status says what has changed in the worktree that path is in.
 func Status(path string) (protocol.GitStatusResult, *protocol.Error) {
 	var res protocol.GitStatusResult
-	path, perr := absolute(path)
+	root, perr := Root(path)
 	if perr != nil {
 		return res, perr
 	}
-	root, err := git(queryLimit, path, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return res, protocolError(err)
-	}
-	res.Root = filepath.Clean(filepath.FromSlash(strings.TrimSpace(root)))
+	res.Root = root
 
-	out, err := git(queryLimit, res.Root, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
+	out, err := git(queryLimit, res.Root, statusArgs...)
 	if err != nil {
 		return res, protocolError(err)
 	}
@@ -36,7 +45,10 @@ func Status(path string) (protocol.GitStatusResult, *protocol.Error) {
 
 	// The line counts are a nicety. A repository with no commit yet has no
 	// HEAD to compare against, and that is not an error.
-	if out, err := git(queryLimit, res.Root, "diff", "--numstat", "-z", "HEAD"); err == nil {
+	tracked := func(f protocol.GitFile) bool { return f.Index != "?" }
+	if !slices.ContainsFunc(res.Files, tracked) {
+		// Nothing for git to compare.
+	} else if out, err := git(queryLimit, res.Root, "diff", "--numstat", "-z", "HEAD"); err == nil {
 		counts := parseNumstat(out)
 		for i := range res.Files {
 			if n, ok := counts[res.Files[i].Path]; ok {
@@ -45,7 +57,25 @@ func Status(path string) (protocol.GitStatusResult, *protocol.Error) {
 		}
 	}
 	countUntracked(res.Root, res.Files)
+	res.Files, res.Truncated = fitting(res.Files)
 	return res, nil
+}
+
+// How much of a status fits in one message. Tests lower it.
+var statusBudget = 900 << 10
+
+// fitting returns the first of files, as many as fit in one message. git
+// lists the ones it does not track last, and those are what there can be
+// too many of.
+func fitting(files []protocol.GitFile) (fit []protocol.GitFile, cut bool) {
+	size := 0
+	for i, file := range files {
+		data, err := json.Marshal(file)
+		if size += len(data) + 1; err != nil || size > statusBudget {
+			return files[:i], true
+		}
+	}
+	return files, false
 }
 
 // parseStatus reads the output of git status --porcelain=v2 --branch -z.
@@ -172,31 +202,55 @@ func countUntracked(root string, files []protocol.GitFile) {
 }
 
 // index runs a git command that takes a list of files, which are relative to
-// the worktree's root.
-func index(path string, files []string, args ...string) *protocol.Error {
-	path, perr := absolute(path)
-	if perr != nil {
-		return perr
-	}
-	if len(files) == 0 {
-		return nil
-	}
+// root, the worktree's root.
+func index(root string, files []string, args ...string) *protocol.Error {
 	// The names are taken as they are, not as patterns.
 	args = append(append([]string{"--literal-pathspecs"}, args...), "--")
-	if _, err := git(queryLimit, path, append(args, files...)...); err != nil {
-		return protocolError(err)
+	for batch := range batches(files) {
+		if _, err := git(changeLimit, root, slices.Concat(args, batch)...); err != nil {
+			return protocolError(err)
+		}
 	}
 	return nil
 }
 
+// batches splits a list of files so that each part fits on a command line.
+// Windows allows 32767 characters in all.
+func batches(files []string) iter.Seq[[]string] {
+	const room = 24 << 10
+	return func(yield func([]string) bool) {
+		from, size := 0, 0
+		for i, file := range files {
+			// Each name also takes a space, and quotes when it has spaces.
+			if size += len(file) + 3; size > room && i > from {
+				if !yield(files[from:i]) {
+					return
+				}
+				from, size = i, len(file)+3
+			}
+		}
+		if from < len(files) {
+			yield(files[from:])
+		}
+	}
+}
+
 // Stage adds files to the index, deletions included.
 func Stage(path string, files []string) *protocol.Error {
-	return index(path, files, "add", "-A")
+	root, perr := Root(path)
+	if perr != nil {
+		return perr
+	}
+	return index(root, files, "add", "-A")
 }
 
 // Unstage takes files out of the index again.
 func Unstage(path string, files []string) *protocol.Error {
-	return index(path, files, "reset", "-q")
+	root, perr := Root(path)
+	if perr != nil {
+		return perr
+	}
+	return index(root, files, "reset", "-q")
 }
 
 // Commit commits what is staged and returns the new HEAD.
@@ -208,7 +262,7 @@ func Commit(path, message string) (string, *protocol.Error) {
 	if strings.TrimSpace(message) == "" {
 		return "", protocol.Errorf(protocol.ErrInvalidRequest, "the commit message is empty")
 	}
-	if _, err := git(commitLimit, path, "commit", "-m", message); err != nil {
+	if _, err := git(changeLimit, path, "commit", "-m", message); err != nil {
 		return "", protocolError(err)
 	}
 	head, err := git(queryLimit, path, "rev-parse", "HEAD")

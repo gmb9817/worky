@@ -54,6 +54,21 @@ lets the development server connect. Leave the daemon running.
 pnpm dev
 ```
 
+### Use another machine
+
+Worky has no relay server. Machines reach each other over a private network you
+already have, such as [Tailscale](https://tailscale.com). On the other machine,
+in `daemon/`:
+
+```sh
+go run ./cmd/workyd -share tailscale -allow-origin http://localhost:1420
+```
+
+`go run ./cmd/workyd status` and `token` print the address and the token to
+enter in the app. The token gives full access to the machine, so keep it to
+yourself. [The daemon's page](./daemon/README.md) says how to install it once
+there is a release.
+
 ## How it works
 
 Each machine runs a small Go daemon called `workyd`. It owns the worktrees

@@ -1,5 +1,8 @@
 // Command workyd is the Worky daemon. One runs per machine and owns the
 // sessions on it.
+//
+// With the name of a command it does something else, mostly by asking the
+// daemon that runs. See usage.
 package main
 
 import (
@@ -7,65 +10,309 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sirin-interact/worky/daemon/internal/auth"
+	"github.com/sirin-interact/worky/daemon/internal/lockfile"
+	"github.com/sirin-interact/worky/daemon/internal/logfile"
 	"github.com/sirin-interact/worky/daemon/internal/project"
 	"github.com/sirin-interact/worky/daemon/internal/server"
 	"github.com/sirin-interact/worky/daemon/internal/session"
+	"github.com/sirin-interact/worky/daemon/internal/share"
+	"github.com/sirin-interact/worky/daemon/internal/statefile"
 	"github.com/sirin-interact/worky/daemon/internal/termlog"
+	"github.com/sirin-interact/worky/daemon/internal/userenv"
 	"github.com/sirin-interact/worky/daemon/internal/watch"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+// The daemon's files in its config directory. The packages that keep the
+// others name them.
+const (
+	logName  = "workyd.log"
+	lockName = "workyd.lock"
+	runName  = "workyd.json"
+)
+
+const (
+	// The log file starts over when it reaches this size.
+	maxLog = 4 << 20
+
+	// How long a new session's output waits for a client to take the size.
+	outputHold = time.Second
+
+	// How long another daemon in the same directory may take to leave.
+	lockLimit = 15 * time.Second
+)
+
+const usage = `workyd is the daemon that owns the sessions of Worky on this machine.
+
+  workyd [flags]                   run the daemon
+  workyd status                    say whether it runs, and where it can be reached
+  workyd stop                      end it and the programs in its sessions
+  workyd token                     print the token a client needs
+  workyd service install [flags]   have the system run it (Linux and macOS)
+  workyd service restart           end it and start it again, as after an update
+  workyd service uninstall         undo the installation
+  workyd report                    tell the daemon what an agent is doing, from a hook
+  workyd version                   print the version
+
+The commands take -config-dir if the daemon was started with it.
+
+Flags of the daemon:
+`
+
+// commands are what workyd does besides running the daemon.
+var commands = map[string]func(args []string) error{
+	"status":  func(args []string) error { return status(args, os.Stdout) },
+	"stop":    func(args []string) error { return stop(args, os.Stdout) },
+	"token":   func(args []string) error { return printToken(args, os.Stdout) },
+	"service": func(args []string) error { return service(args, os.Stdout) },
+	"report":  func(args []string) error { return report(args, os.Stdin) },
+	"version": func([]string) error { fmt.Println(buildVersion()); return nil },
+	"help":    func([]string) error { help(os.Stdout); return nil },
+	// What the daemon has the user's shell run. See package userenv.
+	userenv.PrintCommand: func([]string) error { return userenv.Print() },
+}
+
 func main() {
-	if err := run(); err != nil {
+	args := os.Args[1:]
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		command, ok := commands[args[0]]
+		if !ok {
+			fmt.Fprintf(os.Stderr, "workyd: no command %q; see workyd help\n", args[0])
+			os.Exit(2)
+		}
+		if err := command(args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintf(os.Stderr, "workyd %s: %v\n", args[0], err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	o, err := parseOptions(args, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		os.Exit(2) // the flag package has said why
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(ctx, o); err != nil {
 		slog.Error("workyd stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	addr := flag.String("addr", "127.0.0.1:7433", "address to listen on")
-	configDir := flag.String("config-dir", "", "directory for the daemon's own files (default: <user config dir>/worky)")
-	tokenFile := flag.String("token-file", "", "path to the token file (default: <config dir>/token)")
-	allowOrigins := flag.String("allow-origin", "", "comma-separated web origins that may connect besides the app, such as a dev server")
-	flag.Parse()
+func help(w io.Writer) {
+	fmt.Fprint(w, usage)
+	flags, _ := newFlags(w)
+	flags.PrintDefaults()
+}
 
-	dir := *configDir
-	if dir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			return fmt.Errorf("locate config directory: %w", err)
+// options is how the daemon is started.
+type options struct {
+	addr         string
+	dir          string
+	tokenFile    string
+	share        string
+	allowOrigins string
+	// given has the flags that start another daemon the same way, whatever
+	// directory and environment that starts in.
+	given []string
+}
+
+func newFlags(w io.Writer) (*flag.FlagSet, *options) {
+	o := &options{}
+	flags := flag.NewFlagSet("workyd", flag.ContinueOnError)
+	flags.SetOutput(w)
+	flags.Usage = func() { help(w) }
+	flags.StringVar(&o.addr, "addr", "127.0.0.1:7433", "address to listen on")
+	flags.StringVar(&o.dir, "config-dir", "", "directory for the daemon's own files (default: worky in the user's config directory)")
+	flags.StringVar(&o.tokenFile, "token-file", "", "path to the token file (default: token in the config directory)")
+	flags.StringVar(&o.share, "share", "", "comma-separated network interfaces to listen on as well, such as tailscale; used in place of the choice made in the app")
+	flags.StringVar(&o.allowOrigins, "allow-origin", "", "comma-separated web origins that may connect besides the app, such as a dev server")
+	return flags, o
+}
+
+// parseOptions reads the daemon's flags. What is wrong with them is written
+// to w, as the flag package does.
+func parseOptions(args []string, w io.Writer) (*options, error) {
+	flags, o := newFlags(w)
+	if err := flags.Parse(args); err != nil {
+		return nil, err
+	}
+	err := o.complete(flags)
+	if err != nil {
+		fmt.Fprintln(w, "workyd:", err)
+		return nil, err
+	}
+	return o, nil
+}
+
+// complete fills in what the flags leave open.
+func (o *options) complete(flags *flag.FlagSet) (err error) {
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if o.dir, err = configDir(o.dir); err != nil {
+		return err
+	}
+	if o.tokenFile == "" {
+		o.tokenFile = filepath.Join(o.dir, "token")
+	} else if o.tokenFile, err = filepath.Abs(o.tokenFile); err != nil {
+		return err
+	}
+	// Always there: what is the default here need not be the default where
+	// the other daemon starts.
+	o.given = []string{"-config-dir=" + o.dir}
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "config-dir":
+		case "token-file":
+			o.given = append(o.given, "-token-file="+o.tokenFile)
+		default:
+			o.given = append(o.given, "-"+f.Name+"="+f.Value.String())
 		}
-		dir = filepath.Join(base, "worky")
+	})
+	return nil
+}
+
+// configDir returns the directory with the daemon's files. dir is what the
+// user said, or "".
+func configDir(dir string) (string, error) {
+	if dir != "" {
+		return filepath.Abs(dir)
 	}
-	path := *tokenFile
-	if path == "" {
-		path = filepath.Join(dir, "token")
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locate config directory: %w", err)
 	}
-	token, err := auth.LoadOrCreateToken(path)
+	return filepath.Join(base, "worky"), nil
+}
+
+// buildVersion returns the version, with the commit when this is not a
+// release.
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if version != "dev" || !ok {
+		return version
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+			return version + "+" + s.Value[:7]
+		}
+	}
+	return version
+}
+
+// logTo sends the log to a file as well as to standard error. The daemon may
+// have been started with nothing at the other end of standard error, so what
+// happens there does not matter.
+func logTo(path string) (io.Closer, error) {
+	file, err := logfile.Open(path, maxLog)
+	if err != nil {
+		return nil, err
+	}
+	slog.SetDefault(slog.New(slog.NewMultiHandler(
+		slog.NewTextHandler(file, nil),
+		slog.NewTextHandler(os.Stderr, nil),
+	)))
+	return file, nil
+}
+
+// localAddr returns where a program on this machine reaches the daemon that
+// listens on addr.
+func localAddr(addr net.Addr) string {
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// acquire takes the lock on the config directory. A daemon that is on its way
+// out gives up its port first, and gets the time to end its sessions.
+func acquire(path string) (*lockfile.Lock, error) {
+	for deadline := time.Now().Add(lockLimit); ; time.Sleep(100 * time.Millisecond) {
+		lock, err := lockfile.Acquire(path)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, lockfile.ErrHeld) {
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("another workyd uses %s", filepath.Dir(path))
+		}
+	}
+}
+
+// list splits a flag's comma-separated value.
+func list(value string) []string {
+	var out []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// run is the daemon. It ends with ctx, or when a client asks for that.
+func run(ctx context.Context, o *options) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dir := o.dir
+	version := buildVersion()
+	logPath := filepath.Join(dir, logName)
+	if file, err := logTo(logPath); err != nil {
+		slog.Warn("logging to standard error only", "err", err)
+	} else {
+		defer file.Close()
+	}
+	token, err := auth.LoadOrCreateToken(o.tokenFile)
 	if err != nil {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := net.Listen("tcp", o.addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	defer ln.Close()
+	lock, err := acquire(filepath.Join(dir, lockName))
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	// For the commands, which look here for the daemon.
+	runFile := filepath.Join(dir, runName)
+	if err := statefile.Write(runFile, running{PID: os.Getpid(), Addr: localAddr(ln.Addr()), TokenFile: o.tokenFile}); err != nil {
+		slog.Warn("workyd status and stop will not find this daemon", "err", err)
+	}
+	defer func() { _ = statefile.Remove(runFile) }()
+	// Before anything is run, git included. A client that connects meanwhile
+	// waits.
+	environment := userenv.New()
+	environment.Update()
 	watcher, err := watch.New()
 	if err != nil {
 		return fmt.Errorf("watch files: %w", err)
@@ -76,15 +323,31 @@ func run() error {
 		return fmt.Errorf("load projects: %w", err)
 	}
 	defer projects.Close()
-	sessions := session.NewManager(termlog.Options{})
-	defer sessions.Shutdown()
-
-	var origins []string
-	for origin := range strings.SplitSeq(*allowOrigins, ",") {
-		if origin = strings.TrimSpace(origin); origin != "" {
-			origins = append(origins, origin)
-		}
+	sessions, err := session.Open(filepath.Join(dir, "sessions.json"), termlog.Options{})
+	if err != nil {
+		return fmt.Errorf("load sessions: %w", err)
 	}
+	defer sessions.Shutdown()
+	sessions.SetEnvironment(environment)
+	sessions.SetHold(outputHold)
+	if executable, err := os.Executable(); err == nil {
+		sessions.SetReporting("http://"+localAddr(ln.Addr())+"/v1/report/", executable)
+	}
+
+	bound, err := netip.ParseAddrPort(ln.Addr().String())
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	sharing := share.Options{Pick: list(o.share), Addr: bound}
+	if len(sharing.Pick) == 0 {
+		sharing.File = filepath.Join(dir, "network.json")
+	}
+	sharer, err := share.New(sharing)
+	if err != nil {
+		return fmt.Errorf("load network settings: %w", err)
+	}
+	defer sharer.Close()
+
 	srv := &http.Server{
 		Handler: server.New(server.Options{
 			Token:          token,
@@ -92,14 +355,19 @@ func run() error {
 			Sessions:       sessions,
 			Projects:       projects,
 			Watcher:        watcher,
-			AllowedOrigins: origins,
+			Sharer:         sharer,
+			AllowedOrigins: list(o.allowOrigins),
+			Stop:           cancel,
 		}),
-		ReadHeaderTimeout: 10 * time.Second,
+		// These end with the handshake of a WebSocket.
+		ReadTimeout: 10 * time.Second,
+		IdleTimeout: time.Minute,
 	}
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	slog.Info("workyd listening", "addr", ln.Addr().String(), "version", version, "token_file", path)
+	slog.Info("workyd listening", "addr", ln.Addr().String(), "version", version, "token_file", o.tokenFile, "log_file", logPath)
+	sharer.Start(srv.Serve)
 
 	select {
 	case err := <-errc:
@@ -107,10 +375,13 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	sharer.Close()
+	slog.Info("workyd is stopping")
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
+		slog.Warn("requests were cut off", "err", err)
+		_ = srv.Close()
 	}
 	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
