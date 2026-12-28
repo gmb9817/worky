@@ -28,12 +28,20 @@ test('mobile navigation and terminal bridge', async (t) => {
   const deferred = new Set(['terminal'])
   const handlers = {}
   const tty = { value: '' }
-  const fields = { '#tty': tty, '.source': {}, '.filters': {}, '#rows': {} }
+  const toast = { hidden: true }
+  const pane = { scrollTop: 0, scrollHeight: 900, clientHeight: 400, classList: { contains: () => false } }
+  const fields = { '#tty': tty, '.filters': {}, '#rows': {} }
   const root = {
     addEventListener(type, fn) {
       handlers[type] = fn
     },
-    querySelector: (selector) => fields[selector] || null,
+    querySelector(selector) {
+      const html = this.innerHTML || ''
+      if (selector === '.source') return html.includes('class="pane source"') ? pane : null
+      if (selector === '.thread,.main .pane' || selector === '.main .pane')
+        return html.includes('class="pane') && !html.includes('id="rows"') ? pane : null
+      return fields[selector] || null
+    },
     querySelectorAll: () => [],
   }
   const tap = async (action) => {
@@ -91,7 +99,11 @@ test('mobile navigation and terminal bridge', async (t) => {
   t.mock.method(globalThis, 'setInterval', () => {})
   const browser = {
     window: { WorkyAndroid: phone, Terminal, addEventListener() {} },
-    document: { documentElement: { dataset: {} }, querySelector: () => root, addEventListener() {} },
+    document: {
+      documentElement: { dataset: {} },
+      querySelector: (selector) => selector === '#toast' ? toast : root,
+      addEventListener() {},
+    },
     matchMedia: () => ({ addEventListener() {} }),
     localStorage: { getItem: () => '{bad', setItem() { throw Error('quota') } },
   }
@@ -114,7 +126,7 @@ test('mobile navigation and terminal bridge', async (t) => {
     assert.match(fields['.filters'].innerHTML, /전체 1.*답변 필요 0.*진행 중 0/)
     await tap('search')
   })
-  await t.test('empty review can refresh, binary rows are disabled, metadata-only changes are readable', async () => {
+  await t.test('empty review can refresh and open patches with or without source rows', async () => {
     await tap('open:preview2')
     await tap('menu')
     await tap('review')
@@ -123,20 +135,75 @@ test('mobile navigation and terminal bridge', async (t) => {
     await tap('refresh')
     requests.at(-1).reply({ files: [
       { name: 'mode', add: 0, del: 0 }, { name: 'image', binary: true, add: 0, del: 0 },
+      { name: 'empty', new: true, add: 0, del: 0 }, { name: 'normal', add: 1, del: 0 },
     ] })
     await tick()
     deferred.delete('changes')
     assert.match(root.innerHTML, /data-do="diff:1"[^>]*disabled/)
     deferred.add('diff')
-    await tap('diff:0')
-    requests.at(-1).reply({ text: 'old mode 100644\nnew mode 100755' })
-    await tick()
+    for (const [index, text, expected, quotable] of [
+      [0, 'old mode 100644\nnew mode 100755', 'new mode 100755', false],
+      [2, '', '빈 파일', false],
+      [3, '@@ -0,0 +1 @@\n+content', 'content', true],
+    ]) {
+      pane.scrollTop = 230
+      await tap('diff:' + index)
+      requests.at(-1).reply({ text })
+      await tick()
+      assert.equal(toast.hidden, true, toast.textContent)
+      assert.ok(root.innerHTML.includes(expected))
+      assert.equal(root.innerHTML.includes('data-do="quote"'), quotable)
+      assert.equal(pane.scrollTop, 0)
+      window.workyBack()
+    }
     deferred.delete('diff')
-    assert.match(root.innerHTML, /new mode 100755/)
-    assert.doesNotMatch(root.innerHTML, /data-do="quote"/)
     window.workyBack()
     window.workyBack()
-    window.workyBack()
+  })
+  await t.test('file navigation starts at the top even for an empty file', async () => {
+    await tap('open:preview0')
+    await tap('menu')
+    pane.scrollTop = 250
+    await tap('files')
+    assert.equal(pane.scrollTop, 0)
+    await tap('browse:0')
+    deferred.add('files')
+    pane.scrollTop = 180
+    await tap('browse:0')
+    requests.at(-1).reply({ text: '' })
+    await tick()
+    deferred.delete('files')
+    assert.match(root.innerHTML, /class="filesCode"><\/pre>/)
+    assert.equal(pane.scrollTop, 0)
+    assert.equal(toast.hidden, true, toast.textContent)
+    await tap('back')
+    await tap('back')
+    await tap('back')
+    await tap('back')
+  })
+  await t.test('a question resolved on another phone during composition cannot send a stale answer', async (t) => {
+    deferred.add('sync')
+    deferred.add('answer')
+    t.after(() => {
+      deferred.delete('sync')
+      deferred.delete('answer')
+      window.workyBack()
+    })
+    await tap('open:preview0')
+    const data = await demo({ op: 'sync', id: 'preview0' })
+    data.active.pending = [{ key: 'old', label: 'Question', questions: [{ id: 'q', question: '?' }] }]
+    requests.at(-1).reply(data)
+    await tick()
+    window.workyResume()
+    handlers.compositionstart()
+    data.active.pending = []
+    requests.at(-1).reply(data)
+    await tick()
+    handlers.compositionend()
+    await tap('answer:old')
+    assert.equal(requests.at(-1).op, 'sync')
+    assert.equal(toast.hidden, true, toast.textContent)
+    assert.doesNotMatch(root.innerHTML, /data-do="answer:old"/)
   })
   await t.test('an update arriving during IME composition is visible even without another poll', async (t) => {
     await tap('open:preview0')

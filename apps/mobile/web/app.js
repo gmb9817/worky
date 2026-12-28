@@ -939,11 +939,11 @@ function resetConnection() {
 }
 // A poll may finish after composition has started. The next poll can return
 // "same", so the committed revision must still reach the screen after the IME.
-function renderUpdate(end = false) {
+function renderUpdate(scroll) {
   if (ime) pendingRender = true
-  else render('', end)
+  else render('', scroll)
 }
-function render(focus = '', end = false) {
+function render(focus = '', scroll = 'preserve') {
   if (!connected() && (id || state.instance || liveTerminal)) resetConnection()
   if (liveTerminal && page === 'pty') return
   // Replacing the input can remove it without a compositionend event.
@@ -999,8 +999,10 @@ function render(focus = '', end = false) {
   const rowsEl = root.querySelector('#rows')
   if (rowsEl) rowsEl.scrollTop = sideOffset
   const next = root.querySelector('.thread,.main .pane')
-  if (next && next !== rowsEl)
-    next.scrollTop = end || (bottom && next.classList.contains('thread')) ? next.scrollHeight : offset
+  if (next && next !== rowsEl) {
+    const follow = scroll === 'end' || (scroll === 'preserve' && bottom && next.classList.contains('thread'))
+    next.scrollTop = follow ? next.scrollHeight : scroll === 'top' ? 0 : offset
+  }
   if (modal) root.querySelector('.sheet button')?.focus({ preventScroll: true })
   else if (focus) root.querySelector('#' + focus)?.focus({ preventScroll: true })
   else if (saved) {
@@ -1127,7 +1129,7 @@ async function open(key) {
   changesRequest++
   render()
   await sync(true)
-  if (id === key && f && page === 'thread') renderUpdate(true)
+  if (id === key && f && page === 'thread') renderUpdate('end')
 }
 async function change(op, extra = {}) {
   const before = id
@@ -1184,8 +1186,7 @@ async function files(name) {
   dir = name
   directory = data
   page = 'files'
-  render()
-  root.querySelector('.main .pane').scrollTop = 0
+  render('', 'top')
 }
 async function send() {
   if (!f || ime || offline) return
@@ -1213,14 +1214,14 @@ async function send() {
   try {
     await sendDraft(d, f, (payload) => api('send', { id, ...payload }))
     if (!current()) return
-    renderUpdate(true)
+    renderUpdate('end')
     await sync(true)
   } catch (e) {
     if (current()) void sync(true)
     throw e
   } finally {
     delete d.sending
-    if (current()) renderUpdate(true)
+    if (current()) renderUpdate('end')
   }
 }
 
@@ -1433,9 +1434,13 @@ async function perform(key) {
       await change('answer', { key: arg, value })
       return
     case 'answer': {
-      const questions = f.pending.find((x) => x.key === arg).questions
+      // During IME composition a sync can retire the request before its button disappears.
+      const questions = f?.pending.find((x) => x.key === arg)?.questions
+      if (!questions) return render()
+      const inputs = questions.map((_, i) => root.querySelector(`#a-${arg}-${i}`))
+      if (inputs.some((input) => !input)) return render()
       const answers = Object.fromEntries(
-        questions.map((q, i) => [q.id, { answers: [root.querySelector(`#a-${arg}-${i}`).value] }]),
+        questions.map((q, i) => [q.id, { answers: [inputs[i].value] }]),
       )
       await change('answer', { key: arg, value: answers })
       return
@@ -1444,7 +1449,7 @@ async function perform(key) {
       const { current } = pageContext()
       if (!(await refreshChanges()) || !current()) return
       page = 'review'
-      break
+      return render('', 'top')
     }
     case 'diff': {
       const { target, current } = pageContext()
@@ -1455,9 +1460,7 @@ async function perform(key) {
       patch = data.text
       picked = -1
       page = 'diff'
-      render()
-      root.querySelector('.source').scrollTop = 0
-      return
+      return render('', 'top')
     }
     case 'line':
       picked = picked === n ? -1 : n
@@ -1467,7 +1470,7 @@ async function perform(key) {
       const label = diffPath + ':' + r.number + (r.old ? ' (변경 전)' : '')
       d.ref = { label, text: label + '\n> ' + r.line.slice(1) }
       page = 'thread'
-      render('draft', true)
+      render('draft', 'end')
       return
     }
     case 'files':
@@ -1477,7 +1480,7 @@ async function perform(key) {
     case 'ref':
       d.ref = { label: dir, text: '참조 파일: ' + dir }
       page = 'thread'
-      render('draft', true)
+      render('draft', 'end')
       return
     case 'unref':
       d.ref = null
