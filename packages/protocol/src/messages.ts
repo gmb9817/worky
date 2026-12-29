@@ -2,6 +2,7 @@
 // The Go side lives in daemon/internal/protocol. Change both together.
 import type { AccountList, AccountMethods } from "./accounts.ts";
 import type { ManagedSession, RunCommands, RunQueries, RunReceipt } from "./runs.ts";
+import type { Team, TeamMethods } from "./team.ts";
 
 /** Newest protocol version this package speaks. */
 export const PROTOCOL_VERSION = 1;
@@ -37,6 +38,8 @@ export type ErrorCode =
   | "git_failed"
   | "in_use"
   | "busy"
+  | "unavailable"
+  | "limit_reached"
   | "internal";
 
 export interface ProtocolError {
@@ -454,7 +457,7 @@ export interface RateWindow {
 }
 
 /** Every method, with its params and result. */
-export interface Methods extends RunCommands, RunQueries, AccountMethods {
+export interface Methods extends RunCommands, RunQueries, AccountMethods, TeamMethods {
   "host.info": { params: Empty; result: HostInfo };
   "project.inspect": { params: { path: string }; result: Repository };
   "project.init": { params: { path: string; branch: string; existing: boolean }; result: { project: Project } };
@@ -518,6 +521,8 @@ export type Method = keyof Methods;
 export interface Events {
   "run.changed": RunReceipt;
   "account.changed": AccountList;
+  "team.changed": { team: Team };
+  "team.removed": { teamId: string };
   "session.created": { session: Session };
   "session.updated": { session: Session };
   "session.closed": { sessionId: string };
