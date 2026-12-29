@@ -8,7 +8,7 @@ import { devices } from '../server/devices.mjs'
 import { bridge } from '../server/host.mjs'
 import { providers } from '../server/providers.mjs'
 import { Session } from '../server/session.mjs'
-import { chooseModel, sendDraft, syncDraft } from '../web/draft.js'
+import { chooseModel, sendDraft, syncDraft } from '../expo/src/core/draft.mjs'
 
 const models = [{ id: 'test', efforts: ['low', 'high'] }]
 const message = { model: 'test', effort: 'low', text: '작업', mode: 'queue' }

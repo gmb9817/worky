@@ -1,6 +1,6 @@
 # Worky Mobile · 갤럭시 첫 버전 제안
 
-> 현재 구현과 연결 방법은 [갤럭시 개발 빌드 안내](../apps/mobile/README.md)에 정리했다. 아래는 최초 설계 기록이다. 첫 APK에서는 Android WebView와 Java, PC의 Node 브리지를 사용한다. QR 대신 일회용 코드를 입력한다.
+> 이 문서는 최초 설계 기록이다. 현재 갤럭시와 iPhone 앱은 React Native와 Expo를 사용한다. 설치와 QR 등록은 [모바일 앱 안내](../apps/mobile/README.md)를 참조한다.
 
 검토 기준은 `master`의 `195be71`이다. 아래 내용은 설계 제안이며 모바일 실행 결과는 아직 없다. [기여 가이드](../CONTRIBUTING.md)는 모바일 앱과 릴레이를 외부 기여 범위에서 제외한다. 첫 실험은 독립 브랜치에서 진행하고, 본 프로젝트 편입은 별도 제품 결정으로 남긴다.
 

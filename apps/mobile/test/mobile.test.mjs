@@ -14,7 +14,7 @@ import { Terminals } from '../server/worky.mjs'
 import { decodeFrame } from '../../../packages/protocol/src/frames.ts'
 import { browse, changes, diff, worktrees } from '../server/files.mjs'
 import { codexModels, claudeModels, Codex, Claude, Gemini } from '../server/providers.mjs'
-import { chooseModel, sendDraft, syncDraft } from '../web/draft.js'
+import { chooseModel, sendDraft, syncDraft } from '../expo/src/core/draft.mjs'
 import { acpSession } from './acp-fixture.mjs'
 
 const sample = { id: 'example', efforts: ['medium', 'high'], default: 'medium', image: true }
@@ -661,6 +661,9 @@ test('single-use pairing, authorized refresh, revocation', async (t) => {
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
       body: JSON.stringify({ op }),
     })
+  const url = 'http://127.0.0.1:' + host.server.address().port
+  for (const path of ['/', '/index.html', '/app.js']) assert.equal((await fetch(url + path)).status, 404)
+  assert.equal((await fetch(url + '/api', { method: 'HEAD' })).status, 404)
   const code = host.issue()
   const { key } = await (await request(code, 'pair')).json()
   assert.ok(key)

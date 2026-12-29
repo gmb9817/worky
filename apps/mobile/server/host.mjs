@@ -4,7 +4,7 @@ import { devices as registry } from './devices.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir, hostname } from 'node:os'
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { Session } from './session.mjs'
 import { providers } from './providers.mjs'
@@ -12,14 +12,6 @@ import { browse, changes, diff, worktrees } from './files.mjs'
 import { Terminals } from './worky.mjs'
 import { Workspace } from './workspace.mjs'
 
-const staticRoot = fileURLToPath(new URL('../dist/web/', import.meta.url))
-const mime = {
-  html: 'text/html',
-  css: 'text/css',
-  js: 'text/javascript',
-  mjs: 'text/javascript',
-  png: 'image/png',
-}
 export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'), options = {}) {
   roots = roots.map((p) => realpathSync(p))
   let trees = await worktrees(roots)
@@ -180,17 +172,8 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       "default-src 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'",
     )
     try {
-      if (options.tls && req.method !== 'POST') return json({}, 404)
-      if (req.method === 'GET') {
-        const name = req.url === '/' ? 'index.html' : req.url.slice(1)
-        const type = mime[name.split('.').pop()]
-        if (!/^[a-z0-9-]+\.(html|js|mjs|png|css)$/.test(name) || !type) return json({}, 404)
-        const data = readFileSync(path.join(staticRoot, name))
-        res.writeHead(200, { 'Content-Type': type })
-        res.end(data)
-        return
-      }
-      if (req.url !== '/api' || req.method !== 'POST' || req.headers['content-type'] !== 'application/json')
+      if (req.method !== 'POST') return json({}, 404)
+      if (req.url !== '/api' || req.headers['content-type'] !== 'application/json')
         return json({}, 400)
       const token = req.headers.authorization?.replace(/^Bearer /, '')
       const pair = devices.valid(token)

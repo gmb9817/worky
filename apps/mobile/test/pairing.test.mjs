@@ -12,7 +12,7 @@ import selfsigned from 'selfsigned'
 import { controller } from '../server/desktop.mjs'
 import { relay, forward } from '../server/relay.mjs'
 import { devices } from '../server/devices.mjs'
-import { decodeLink } from '../web/pairing.js'
+import { decodeLink } from '../expo/src/core/pairing.mjs'
 
 const loop = '127.0.0.1'
 async function listen(server) {
