@@ -15,13 +15,15 @@ def install(root, env, workyd):
                CLAUDE_CONFIG_DIR=str(root / ".claude"), CODEX_HOME=str(root / ".codex"),
                PATH=str(folder) + os.pathsep + env["PATH"],
                TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
-    for name in ("claude", "codex", "gemini"):
+    for name in ("claude", "codex", "agy", "gemini"):
         if os.name == "nt":
             # Direct tasks on Windows require a native executable or a known
             # npm entry point. Exercise the same safe argument path as a real CLI.
             entry = folder / "node_modules" / {
                 "codex": "@openai/codex/bin/codex.js",
                 "claude": "@anthropic-ai/claude-code/cli.js",
+                # Antigravity has no such entry point. This one is never run.
+                "agy": "unused/agy.js",
                 "gemini": "@google/gemini-cli/dist/index.js",
             }[name]
             entry.parent.mkdir(parents=True, exist_ok=True)
@@ -193,6 +195,12 @@ def main():
             return
         (folder / "claude-ok.new").write_text(json.dumps({"settings": settings, "rest": rest}), encoding="utf-8")
         (folder / "claude-ok.new").replace(folder / "claude-ok")
+    elif cli == "agy" and sys.argv[2:] == ["--no-server", "usage", "--json"]:
+        # Slower than the others, which must not wait for it.
+        time.sleep(1.5)
+        print(json.dumps({"response": "unused-fixture", "command": {"name": "usage", "data": {"groups": [{"buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": .82},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": .36}]}]}}}))
     elif cli == "gemini":
         print("Context remaining 60%")
         (folder / "gemini-ready").touch()

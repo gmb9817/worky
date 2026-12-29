@@ -185,7 +185,7 @@ def check(page, root, env):
     expect(page.locator(".md-body h1")).to_have_text("Worky")
     page.keyboard.press("Control+Shift+n")
     sizes = set()
-    for agent in ("Claude Code", "Codex CLI", "Gemini CLI", "터미널"):
+    for agent in ("Claude Code", "Codex CLI", "Antigravity CLI", "Gemini CLI", "터미널"):
         click(agent)
         box = page.locator(".dialog").bounding_box()
         sizes.add((round(box["width"]), round(box["height"])))
@@ -356,6 +356,8 @@ def check(page, root, env):
     # What an agent has used shows without being asked for, as far as it is known.
     expect(page.locator(".quota.codex")).to_contain_text("37%")
     expect(page.locator(".quota.claude.none")).to_have_count(1)
+    # What is left of Antigravity's 5 hours is 36%.
+    expect(page.locator(".quota.agy")).to_contain_text("64%")
     page.locator(".quota.codex").click()
     expect(page.locator(".usage")).to_contain_text("37%")
     page.keyboard.press("Escape")
@@ -367,12 +369,19 @@ def check(page, root, env):
         assert Path(row.locator("small").inner_text()).resolve().parent == fixtures
         row.click()
         expect(page.get_by_role("switch", name=f"{label} 사용량 표시")).to_be_checked()
-    # An agent that is removed or installed meanwhile is noticed.
+    # Antigravity is started the same way.
+    agy = page.locator(".agent-entry > button").filter(has_text="Antigravity CLI")
+    assert Path(agy.locator("small").inner_text()).resolve().parent == fixtures
+    agy.click()
+    expect(page.get_by_role("textbox", name="Antigravity CLI 실행 명령")).to_be_visible()
+    expect(page.get_by_role("switch", name="Antigravity CLI 사용량 표시")).to_be_checked()
+    # An agent that is removed or installed meanwhile is noticed. Gemini CLI is
+    # only offered where it is.
     program = next(fixtures.glob("gemini*"))
     away = root / program.name
     program.rename(away)
     page.evaluate("dispatchEvent(new Event('focus'))")
-    expect(row).not_to_contain_text("agent-fixtures")
+    expect(row).to_have_count(0)
     away.rename(program)
     page.evaluate("dispatchEvent(new Event('focus'))")
     expect(row).to_contain_text("agent-fixtures")
