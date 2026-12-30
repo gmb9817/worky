@@ -123,7 +123,9 @@ specified path or a failing check stop that result from being integrated.
 **Parallel tasks** above the task list has verification details and the
 integration branch. The workers stand under the task they were started from.
 The menu of the run, which each of them has as well,
-retries and stops them. Before the merge starts, **Add an edit** there
+retries and stops them. If an agent runs into its usage limit, the edits it has
+not started are held. **Retry** on the failed one lets them go on too.
+Before the merge starts, **Add an edit** there
 takes one more file and edit instruction with the same launcher settings,
 up to four edits in total. It uses the original base and includes the new
 result in the pending merge. The original workers and answers stay in place.

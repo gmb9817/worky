@@ -191,6 +191,17 @@ func (m *Manager) invoke(j *job, dir, launch string, argv []string) result {
 		// that of the last command in it. The report and the verifier say how
 		// the task went.
 		out.err = fmt.Errorf("%s exited with code %d", args[0], *exit)
+		// The log of a verifier is kept in the attempt. All that is left of a
+		// worker is its session, which the user may not have open.
+		if !j.verify {
+			line, limited := lastWords(s.Log.Tail(4096))
+			if line != "" {
+				out.err = fmt.Errorf("%w: %s", out.err, line)
+			}
+			if limited {
+				out.limited = agentOf(t)
+			}
+		}
 	}
 	return out
 }

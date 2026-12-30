@@ -2,7 +2,7 @@
 // answered at the bottom of the task it comes from. Beside them, the parallel
 // runs that go on.
 
-import type { Run, RunTask, TaskStatus } from "@worky/protocol";
+import type { Run, RunTask } from "@worky/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import { t } from "../lib/i18n.ts";
@@ -107,7 +107,7 @@ export function Asked({ ws }: { ws: Workspace }) {
   const own = questions.value.filter((q) => q.ws?.key === ws.key);
   const step = stepOf(ws);
   return <>
-    {step && !own.length && <div class="strip in-sheet step" role="status"><Phase task={step.task} />
+    {step && !own.length && <div class="strip in-sheet step" role="status"><Phase run={step.run} task={step.task} />
       <span class="grow"><span class="cut">{stepName(step.task)}</span>{(step.task.reason || step.task.attempt?.summary) && <span class="aside">{step.task.reason || step.task.attempt?.summary}</span>}</span>
       {step.task.status === "failed" && <button type="button" class="btn s" onClick={() => void actOn(step, "task.retry")}>{t("Retry", "재시도")}</button>}
       <button type="button" class="ib" aria-label={t("Parallel tasks", "병렬 작업")} title={t("Parallel tasks", "병렬 작업")} aria-haspopup="menu" onClick={(e) => openMenu(e.currentTarget, runMenu(step.host, step.run, step.task))}><Icon name="ellipsis" /></button></div>}
@@ -120,7 +120,8 @@ export const isAsked = (ws: Workspace): boolean => !!stepOf(ws) || questions.val
 
 /* ---- Parallel runs ---- */
 
-function phase(status: TaskStatus): string {
+function phase({ status, command }: RunTask, { limited }: Run): string {
+  if (status === "ready" && limited?.some((agent) => agent === command?.[0])) return t("Held by the usage limit", "사용량 한도로 보류");
   switch (status) {
     case "passed": return t("Passed", "검증 통과");
     case "blocked": case "blocked_failed": return t("Waiting for earlier work", "선행 작업 대기");
@@ -136,7 +137,7 @@ function phase(status: TaskStatus): string {
     default: return t("Preparing", "준비 중");
   }
 }
-const Phase = ({ task }: { task: RunTask }) => <span class={classes("phase", task.status)}>{phase(task.status)}</span>;
+const Phase = ({ run, task }: { run: Run; task: RunTask }) => <span class={classes("phase", task.status)}>{phase(task, run)}</span>;
 
 /** What can be done with a run, and with one step of it. */
 export function runMenu(host: Host, run: Run, task?: RunTask): (MenuItem | null)[] {
@@ -165,7 +166,7 @@ function RunView({ host, run }: { host: Host; run: Run }) {
     {run.tasks.map((task) => {
       const a = task.attempt;
       const ws = a?.worktree ? allWorkspaces.value.find((w) => w.hostId === host.config.id && w.path === a.worktree) : undefined;
-      const line = <><span class="cut grow" title={task.paths?.join(", ")}>{stepName(task)}</span><Phase task={task} /></>;
+      const line = <><span class="cut grow" title={task.paths?.join(", ")}>{stepName(task)}</span><Phase run={run} task={task} /></>;
       return <div class="work-step" key={task.id}>
         {ws ? <button type="button" class="row" title={t("Open task", "작업 열기")} onClick={() => { closePopover(false); select(ws); }}>{line}</button> : <div class="row still">{line}</div>}
         {task.reason && <p role="alert">{task.reason}</p>}
