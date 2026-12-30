@@ -8,6 +8,7 @@ import { MAX_AGENT_MESSAGE, MAX_FILE_CHUNK, type AgentAnswerParams, type AgentCo
 import { t } from "./i18n.ts";
 import { join } from "./paths.ts";
 import { clientOf, hostOf, hosts, report, select, sessions, showTab, supports, type Host, type Workspace } from "./store.ts";
+import { holdsUnsent } from "./unsent.ts";
 import { toBase64 } from "./util.ts";
 
 /** The thin list over the input: which one it is, the line that is open in it, and whether that has the whole view. */
@@ -78,6 +79,12 @@ export function showAgent(ws: Workspace, session: Session, agentId: string): voi
   inTerminal.value = { ...inTerminal.peek(), [session.id]: false };
   setDock(session.id, { list: "agents", open: agentId });
 }
+
+holdsUnsent(() => {
+  const listed = new Set(Object.values(sessions.peek()).flat().map((session) => session.id));
+  return Object.entries(drafts.peek()).some(([id, draft]) => listed.has(id) && (!!draft.text.trim() || draft.files.length > 0))
+    || Object.values(outgoing.peek()).some((list) => list.length > 0);
+});
 
 // A session that is gone leaves nothing behind.
 effect(() => {

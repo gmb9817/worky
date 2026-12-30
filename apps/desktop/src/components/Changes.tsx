@@ -7,7 +7,8 @@ import { changeNote, discard, inConflict, isGone, sides, stage } from "../lib/ch
 import { docs } from "../lib/docs.ts";
 import { many, t } from "../lib/i18n.ts";
 import { baseName, dirName, isWithin, join } from "../lib/paths.ts";
-import { clientOf, frontTab, gitErrors, gitStatus, openFile, refreshGit, report, reviewFile, reviews, say, supports, type Workspace } from "../lib/store.ts";
+import { allWorkspaces, clientOf, frontTab, gitErrors, gitStatus, openFile, refreshGit, report, reviewFile, reviews, say, supports, type Workspace } from "../lib/store.ts";
+import { holdsUnsent } from "../lib/unsent.ts";
 import { classes } from "../lib/util.ts";
 import { FileMark, Icon } from "./Icons.tsx";
 import { openMenu } from "./Menu.tsx";
@@ -15,6 +16,7 @@ import { openSync, reopen } from "./Sync.tsx";
 import { openTerminal } from "./Workbench.tsx";
 
 const drafts = new Map<string, string>();
+holdsUnsent(() => allWorkspaces.peek().some((ws) => !!drafts.get(ws.key)?.trim()));
 
 export function Delta({ file }: { file: Pick<GitFile, "added" | "removed"> }) {
   if (!file.added && !file.removed) return null;
