@@ -76,8 +76,31 @@ export async function openTerminal(ws: Workspace): Promise<void> {
 
 function runAgain(ws: Workspace, session: Session, resume = false): void {
   terminals.get(session.id)?.prepare();
-  restartSession(ws.hostId, session.id, resume);
+  restartSession(ws.hostId, session.id, resume).catch(report);
   terminals.get(session.id)?.focus();
+}
+
+/** Wakes an agent that sleeps once somebody looks at it, and not only passes
+ * by. Returns whether it is on its way. */
+function useWaking(ws: Workspace, session: Session): boolean {
+  const asleep = !!session.asleep && ws.host.ready;
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+    if (!asleep) return;
+    let timer = 0;
+    const look = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) timer = window.setTimeout(() => {
+        terminals.get(session.id)?.prepare();
+        restartSession(ws.hostId, session.id, true).catch((error) => { setFailed(true); report(error); });
+      }, 300);
+    };
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => { window.clearTimeout(timer); document.removeEventListener("visibilitychange", look); };
+  }, [asleep, session.id]);
+  return asleep && !failed;
 }
 
 function launchItems(ws: Workspace, target: Pane, button: HTMLElement): (MenuItem | null)[] {
@@ -122,7 +145,7 @@ function tabActions(ws: Workspace, tab: Tab, pane: Pane): (MenuItem | null)[] {
   if (tab.session) {
     const session = tab.session;
     actions.push({ label: t("Rename", "이름 바꾸기"), icon: small("pencil"), onPick: () => { showTab(ws, tab.id); renaming.value = "session:" + session.id; } });
-    if (session.status === "exited" && !session.managed) actions.push({ label: t("Run again", "다시 실행"), icon: small("rotate-cw"), onPick: () => { showTab(ws, tab.id); runAgain(ws, session); } });
+    if (session.status === "exited" && !session.asleep && !session.managed) actions.push({ label: t("Run again", "다시 실행"), icon: small("rotate-cw"), onPick: () => { showTab(ws, tab.id); runAgain(ws, session); } });
     if (isShell(session)) actions.push({ label: t("Move below", "아래로 옮기기"), icon: small("panel-bottom"), onPick: () => moveTab(ws, tab.id, "dock") });
   }
   if (pane === "side" || panes.value.main.length > 1) actions.push({
@@ -264,11 +287,13 @@ function SessionFoot({ ws, session }: { ws: Workspace; session: Session }) {
 
 function SessionStrips({ ws, session }: { ws: Workspace; session: Session }) {
   const host = ws.host;
+  const waking = useWaking(ws, session);
   if (host.state !== "open") return (
     <div class="strip warn in-sheet" role="status"><Icon name="unplug" size={17} />
       <span class="grow">{host.state === "connecting" && !host.detail ? t(`Connecting to ${hostName(host)}…`, `${hostName(host)}에 연결하는 중…`) : t(`The connection to ${hostName(host)} was lost`, josa(hostName(host), "과의", "와의") + " 연결이 끊겼습니다")}</span>
       <button type="button" class="btn s" onClick={() => reconnectHost(host.config.id)}>{t("Reconnect", "다시 연결")}</button></div>
   );
+  if (waking) return null;
   if (session.status !== "exited") return session.limited ? <LimitStrip ws={ws} session={session} /> : null;
   return (
     <div class="strip in-sheet" role="status"><Icon name="circle-stop" size={17} color="var(--muted)" />

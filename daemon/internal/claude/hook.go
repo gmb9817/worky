@@ -49,6 +49,7 @@ type event struct {
 	Suggest    json.RawMessage
 	Background []background
 	Tasks      bool // that Background was told
+	Scheduled  []json.RawMessage
 	Percent    *float64
 	Tokens     int64
 }
@@ -66,6 +67,7 @@ var wanted = map[string]bool{
 	"effort": true, "context_window": true, "tool_name": true, "tool_use_id": true, "tool_input": true, "tool_response": true,
 	"duration_ms": true, "error": true, "prompt": true, "prompt_id": true, "message_id": true, "final": true, "delta": true,
 	"notification_type": true, "permission_suggestions": true, "background_tasks": true,
+	"session_crons": true,
 }
 
 func readEvent(body io.Reader) (e event, err error) {
@@ -84,6 +86,7 @@ func readEvent(body io.Reader) (e event, err error) {
 		"permission_mode": &e.Mode, "effort": &e.Effort, "context_window": &window, "tool_name": &e.Tool,
 		"tool_use_id": &e.ToolUse, "duration_ms": &e.Ms, "error": &e.Error, "prompt": &e.Prompt, "prompt_id": &e.PromptID, "message_id": &e.Message,
 		"final": &e.Final, "delta": &e.Delta, "notification_type": &e.Notice, "background_tasks": &e.Background,
+		"session_crons": &e.Scheduled,
 	} {
 		if raw := fields[name]; raw != nil {
 			// One that is not as expected is left out, and does not cost the
@@ -205,6 +208,9 @@ func (c *Source) hear(e event) {
 		if e.Tasks {
 			c.runs(e.Background)
 		}
+		// Older versions do not tell of both, and then it is not known.
+		settled := e.Background != nil && e.Scheduled != nil && len(e.Background)+len(e.Scheduled) == 0
+		c.a.Set(func(s *agentview.State) { s.Settled = settled })
 		c.ends(e, e.Event == "StopFailure" && e.Error == "rate_limit")
 	case "Interrupt":
 		if main {

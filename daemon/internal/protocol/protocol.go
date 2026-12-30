@@ -118,6 +118,7 @@ const (
 	MethodSessionRename  = "session.rename"
 	MethodSessionRestart = "session.restart"
 	MethodSessionClose   = "session.close"
+	MethodSessionSleep   = "session.sleepAfter"
 	MethodTerminalAttach = "terminal.attach"
 	MethodTerminalDetach = "terminal.detach"
 	MethodTerminalResize = "terminal.resize"
@@ -227,6 +228,9 @@ type Session struct {
 	Readable bool `json:"readable,omitempty"`
 	// Agents are the subagents that run now.
 	Agents []SessionAgent `json:"agents,omitempty"`
+	// Asleep is set when the daemon ended the agent because it had nothing to
+	// do. Its session is exited, and goes on with session.restart and resume.
+	Asleep bool `json:"asleep,omitempty"`
 }
 
 // Report is the body of POST /v1/report/<key>, by which a session's program
@@ -236,6 +240,9 @@ type Report struct {
 	Model        *string `json:"model,omitempty"`
 	Conversation *string `json:"conversation,omitempty"`
 	Limited      *bool   `json:"limited,omitempty"`
+	// Settled says that nothing goes on in the background and nothing is
+	// scheduled. It goes with the state.
+	Settled *bool `json:"settled,omitempty"`
 }
 
 // Program names a client or a daemon build.
@@ -291,6 +298,12 @@ type SessionCreateParams struct {
 	Name             string            `json:"name,omitempty"`
 	// Account is the ID of the account to use, or "" for the one set for cwd.
 	Account string `json:"account,omitempty"`
+}
+
+// SessionSleepParams has the minutes an agent rests before it is put to sleep,
+// or 0 to never do that.
+type SessionSleepParams struct {
+	Minutes int `json:"minutes"`
 }
 
 type SessionResult struct {

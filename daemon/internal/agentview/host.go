@@ -55,6 +55,7 @@ func (a *Agent) Begin(id string) {
 		return
 	}
 	a.turn, a.said, a.limited = &turn{id: id, began: Now(), doing: protocol.DoingThink}, true, false
+	a.state.Settled = false
 	a.mu.Unlock()
 	a.changed()
 }

@@ -243,6 +243,7 @@ func (c *Source) Send(ctx context.Context, m agentview.Message) error {
 	if _, err := c.see(keys, look, drawLimit, holds); err != nil {
 		return c.undo(ctx, look, err)
 	}
+	c.sess.Submits(text)
 	c.type_(submit)
 	return c.sentOff(ctx, look, x, holds, release)
 }

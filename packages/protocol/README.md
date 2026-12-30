@@ -393,6 +393,17 @@ agent. `agents` are the subagents that run in it, each with `id`, `name`, `title
 `startedAt` and, while it needs an answer, `waiting`. Both are left out otherwise.
 See Agent view.
 
+`asleep` is `true` when the daemon has put the session's agent to sleep. That
+is a Claude which has had nothing to do for a while, 30 minutes unless
+`session.sleepAfter` says otherwise. Its process has ended to give its memory
+back, and `status` is `exited`, while `state` and `stateAt` are what they were.
+`session.restart` with `resume` wakes it, which a client does when its user
+looks at the session. A Claude is left alone while something goes on in the
+background or is scheduled, a client shows its terminal or its conversation, a
+text was typed and not sent, a message waits for it, its account has reached a
+limit, it can be used by remote control, or its user has changed something in it
+that it would not know after a restart.
+
 `worktree` is the `path` of the worktree that `cwd` is in, character for
 character as that worktree's entry in its project has it. It is `null` when
 `cwd` is in no worktree of a project. See Projects.
@@ -404,6 +415,7 @@ character as that worktree's entry in its project has it. It is `null` when
 | `session.rename` | `{ sessionId, name }` | `{}` |
 | `session.restart` | `{ sessionId, command?, account?, resume? }` | `{ session }` |
 | `session.close` | `{ sessionId }` | `{}` |
+| `session.sleepAfter` | `{ minutes }` | `{}` |
 
 - `session.create` without `command` runs the user's default shell. `cwd` is
   the absolute path of a directory. When there is none the error is
@@ -439,6 +451,9 @@ character as that worktree's entry in its project has it. It is `null` when
   loses its terminal, as when a terminal's window is closed, and is killed
   when it is still there 2 seconds later. The answer comes when it is gone, or
   after 8 seconds if the system does not let go of it.
+- `session.sleepAfter` sets how many minutes an agent rests before it is put to
+  sleep, up to a week, and `0` is for never. It holds for all sessions, and is
+  kept. `host.info` returns it as `sleepAfter`.
 - A managed session cannot be restarted. Closing it while it runs returns
   `in_use`. Use `run.cancel` to stop the run or `task.retry` after a failure.
 
@@ -484,7 +499,8 @@ offer. The variable `WORKYD` holds the path of the daemon's executable:
 
 The daemon has Claude Code report by itself, when Claude is the command of a
 session: which conversation it is in, whether it works, waits or is done, its
-model, and in `limited` that a limit ended its turn. For that it passes settings
+model, in `limited` that a limit ended its turn, and in `settled` that nothing is
+left in the background or scheduled. For that it passes settings
 of its own to that one Claude, with hooks that run `workyd report -hook`. They
 come beside the user's own hooks and change none of the user's files. A Claude
 that is started with `--settings` and a file, with a single word such as `auth`
@@ -1538,7 +1554,7 @@ authenticated connection and paths on that host.
 
 | Method | Input | Result |
 | --- | --- | --- |
-| `host.info` | Empty object | `programs` maps detected CLI names to paths. `shell` is the default shell. Optional `claudeStatusLine` gives the local command for session-only Claude usage. Discovery does not run the programs. |
+| `host.info` | Empty object | `programs` maps detected CLI names to paths. `shell` is the default shell. Optional `claudeStatusLine` gives the local command for session-only Claude usage. `sleepAfter` is what `session.sleepAfter` sets. Discovery does not run the programs. |
 | `project.inspect` | `path` | `root`, `worktree`, nullable `branch` and worktree `count`. Does not register the project. |
 | `project.init` | `path`, `branch`, `existing` | Registered project. An existing folder requires an explicit opt-in. |
 | `project.clone` | `source`, `path` | Registered project in a new folder. HTTPS, SSH or an absolute local path. Git on the host handles credentials. |

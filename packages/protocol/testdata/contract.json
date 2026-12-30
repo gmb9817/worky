@@ -1386,7 +1386,8 @@
         "programs": {
           "map": "string"
         },
-        "shell": "string"
+        "shell": "string",
+        "sleepAfter?": "number"
       }
     },
     "project.add": {
@@ -1941,6 +1942,7 @@
               "waiting?": "boolean"
             }
           ],
+          "asleep?": "boolean",
           "cols": "number",
           "command": [
             "string"
@@ -2018,6 +2020,7 @@
                 "waiting?": "boolean"
               }
             ],
+            "asleep?": "boolean",
             "cols": "number",
             "command": [
               "string"
@@ -2099,6 +2102,7 @@
               "waiting?": "boolean"
             }
           ],
+          "asleep?": "boolean",
           "cols": "number",
           "command": [
             "string"
@@ -2189,6 +2193,7 @@
               "waiting?": "boolean"
             }
           ],
+          "asleep?": "boolean",
           "cols": "number",
           "command": [
             "string"
@@ -2243,6 +2248,12 @@
           }
         }
       }
+    },
+    "session.sleepAfter": {
+      "params": {
+        "minutes": "number"
+      },
+      "result": {}
     },
     "task.retry": {
       "params": {
@@ -3258,6 +3269,7 @@
             "waiting?": "boolean"
           }
         ],
+        "asleep?": "boolean",
         "cols": "number",
         "command": [
           "string"
@@ -3331,6 +3343,7 @@
             "waiting?": "boolean"
           }
         ],
+        "asleep?": "boolean",
         "cols": "number",
         "command": [
           "string"
@@ -3483,6 +3496,7 @@
       "conversation?": "string",
       "limited?": "boolean",
       "model?": "string",
+      "settled?": "boolean",
       "state?": {
         "oneOf": [
           "done",

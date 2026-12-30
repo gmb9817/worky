@@ -275,6 +275,7 @@ func (a *Agent) Open(ctx context.Context, id uint32, agent string, limit int, se
 	f.views = append(f.views, v)
 	begun := f.begun
 	a.mu.Unlock()
+	a.sess.Shown(1)
 
 	var err error
 	if !begun {
@@ -486,6 +487,7 @@ func (v *View) Unfollow(id string) {
 func (v *View) Close() {
 	a := v.a
 	a.mu.Lock()
+	was := v.over
 	v.over = true
 	if v.timer != nil {
 		v.timer.Stop()
@@ -507,6 +509,9 @@ func (v *View) Close() {
 		}
 	}
 	a.mu.Unlock()
+	if !was {
+		a.sess.Shown(-1)
+	}
 	for _, stop := range stops {
 		stop()
 	}

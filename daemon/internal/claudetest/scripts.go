@@ -153,7 +153,7 @@ func (s *standin) play(ctx context.Context, cancel context.CancelFunc, text stri
 	if over {
 		s.record("", object{"type": "user", "message": object{"role": "user", "content": []any{object{"type": "text", "text": "[Request interrupted by user]"}}}})
 	}
-	var tasks []any
+	tasks := []any{}
 	for _, t := range s.tasks {
 		kind := "subagent"
 		if t.shell {
@@ -174,7 +174,7 @@ func (s *standin) play(ctx context.Context, cancel context.CancelFunc, text stri
 	case limited:
 		s.hook(context.Background(), "", "StopFailure", object{"error": "rate_limit"})
 	default:
-		s.hook(context.Background(), "", "Stop", object{"background_tasks": tasks})
+		s.hook(context.Background(), "", "Stop", object{"background_tasks": tasks, "session_crons": []any{}})
 	}
 	s.write("", object{"type": "system", "subtype": "turn_duration", "durationMs": 1200})
 	s.draw()

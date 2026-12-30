@@ -40,6 +40,9 @@ type State struct {
 	// Shown says that the terminal shows every ask as well as the clients, so
 	// that none has to be handed back to it.
 	Shown bool
+	// Settled says that the agent, when its last turn ended, had nothing left
+	// that goes on by itself: nothing in the background, and nothing scheduled.
+	Settled bool
 }
 
 // Agent is what is known of the agent in one session.
@@ -125,6 +128,7 @@ type published struct {
 	agents   []protocol.SessionAgent
 	state    protocol.State
 	limited  bool
+	settled  bool // and no message waits
 }
 
 func newAgent(hub *Hub, sess *session.Session) *Agent {
@@ -264,6 +268,7 @@ func (a *Agent) publish() {
 		p.state = protocol.StateWorking
 	case a.said:
 		p.state = protocol.StateDone
+		p.settled = a.state.Settled && len(a.queue)+len(a.fixed) == 0
 	}
 	a.mu.Unlock()
 
@@ -272,13 +277,17 @@ func (a *Agent) publish() {
 	if p.readable != was.readable || !slices.Equal(p.agents, was.agents) {
 		a.sess.ShowAgent(p.readable, p.agents)
 	}
-	if p.state != was.state || p.limited != was.limited {
+	news := p.state != was.state || p.limited != was.limited
+	if news {
 		var r protocol.Report
 		if p.state != "" {
 			r.State = &p.state
 		}
 		r.Limited = &p.limited
 		a.sess.Report(r)
+	}
+	if news || p.settled != was.settled {
+		a.sess.Settle(p.settled) // which the report has taken back
 	}
 }
 
