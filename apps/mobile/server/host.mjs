@@ -10,6 +10,7 @@ import { Session } from './session.mjs'
 import { providers } from './providers.mjs'
 import { browse, changes, diff, worktrees } from './files.mjs'
 import { Terminals } from './worky.mjs'
+import { Companion } from './companion.mjs'
 import { Workspace } from './workspace.mjs'
 
 export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'), options = {}) {
@@ -57,17 +58,20 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
     process.env.WORKY_TOKEN_FILE,
   )
   const workspace = new Workspace(term, () => { revision++ })
+  const desktop = new Companion(workspace, () => trees, () => { revision++ })
   function counts() {
     const all = [...sessions.values()].filter((s) => valid(s.cwd))
+    const pc = desktop.list()
     return {
-      running: all.filter((s) => s.busy).length,
-      waiting: all.filter((s) => s.pending.length).length,
+      running: pc.filter(s => s.busy||s.monitorPending).length + all.filter((s) => s.busy).length,
+      waiting: pc.filter(s => s.waiting).length + all.filter((s) => s.pending.length).length,
       revision,
     }
   }
-  async function route(b, device) {
+  async function route(b, device, registered) {
     switch (b.op) {
       case 'status':
+        await desktop.refresh()
         return counts()
       case 'sync': {
         workspace.metadata(b.refresh)
@@ -76,6 +80,8 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
           restore()
           revision++
         }
+        const pc = await desktop.sync(device, b.id, b.answering, registered)
+        if (!registered()) return {}
         const active = sessions.get(b.id)
         const routes = options.routes?.()
         const watch = valid(b.watch) ? workspace.watch(b.watch) : null
@@ -88,10 +94,16 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
           watch,
           pty: term.enabled,
           revision,
-          list: [...sessions.values()].filter((x) => valid(x.cwd)).map((x) => x.view(false)),
-          active: active && valid(active.cwd) ? active.view() : null,
+          features: desktop.features(),
+          list: [...sessions.values()].filter((x) => valid(x.cwd)).map((x) => x.view(false)).concat(desktop.list()),
+          active: pc || (active && valid(active.cwd) ? active.view() : null),
         }
       }
+      case 'pcCreate': return desktop.create(b)
+      case 'accounts': return { accounts: await desktop.accounts() }
+      case 'usage':
+        await desktop.account(b.account)
+        return desktop.rpc('account.usage', {accountId:b.account})
       case 'create': {
         if (!valid(b.cwd) || !Object.hasOwn(providers, b.agent))
           throw Error('프로젝트와 에이전트를 확인하세요.')
@@ -112,10 +124,12 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
       case 'gitResult':
         return workspace.result(b.job, device)
     }
+    if (typeof b.id === 'string' && b.id.startsWith('pc:')) return desktop.act(b)
     const s = sessions.get(b.id)
     const cwd = s?.cwd ?? b.cwd
     if (!valid(cwd)) throw Error('등록되지 않은 작업 폴더입니다.')
     switch (b.op) {
+      case 'board': case 'teamAction': case 'runDetail': case 'runAnswer': case 'retryTask': return desktop.board(b)
       case 'gitStatus':
         return workspace.overview(cwd)
       case 'gitPatch':
@@ -146,6 +160,9 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
         break
       case 'stop':
         await s.stop(b.runId)
+        break
+      case 'resumeQueue':
+        await s.resumeQueue(b.key)
         break
       case 'cancel':
         s.cancel(b.key)
@@ -198,7 +215,7 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
         revoke(device)
         return json({})
       }
-      const result = await route(b, device)
+      const result = await route(b, device, () => devices.identify(token) === device)
       if (!devices.identify(token)) {
         // The PC can revoke the phone while terminal.attach is still in flight.
         if (b.op === 'terminal' && result.id) term.close(result.id)
@@ -213,11 +230,13 @@ export async function bridge(roots, dir = path.join(homedir(), '.worky-mobile'),
   const revoke = (device) => {
     devices.revoke(device)
     term.detachDevice(device)
+    desktop.focus(device)
   }
   server.on('close', () => {
     closed = true
     devices.cancel()
     term.dispose()
+    desktop.dispose()
     workspace.dispose()
     // Record interrupted work before removing the in-memory queue.
     if (timer) persist()

@@ -30,13 +30,13 @@ class WorkyModule : Module() {
         }
         AsyncFunction("requestMonitored") Coroutine { body: String, expected: Int ->
             val ctx = context
-            require(JSONObject(body).getString("op") == "send")
+            require(JSONObject(body).getString("op") in setOf("send", "resumeQueue"))
             val ticket = Monitor.beginSend(ctx)
             var accepted = 0
             try {
                 withContext(Dispatchers.IO) {
                     val result = request(body)
-                    if (result["status"] == 200 && JSONObject(result["body"] as String).optBoolean("busy")) {
+                    if (result["status"] == 200 && JSONObject(result["body"] as String).let { it.optBoolean("busy") || it.optBoolean("monitorPending") }) {
                         accepted = expected
                     }
                     result

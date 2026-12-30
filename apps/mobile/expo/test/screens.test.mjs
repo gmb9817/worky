@@ -27,6 +27,7 @@ const mocks = {
     },
   },
   expo: { requireOptionalNativeModule: () => null },
+  'expo-clipboard': { setStringAsync: async () => {} },
   'expo-crypto': { randomUUID },
   'expo-image-picker': {},
   'expo-image-manipulator': {},
@@ -160,7 +161,6 @@ Object.assign(rn, {
 mocks['react-native-safe-area-context'] = { SafeAreaProvider: 'Provider', SafeAreaView: 'Safe' }
 mocks['@react-native-async-storage/async-storage'] = { getItem: async () => null, setItem: async () => {} }
 mocks['expo-camera'] = { useCameraPermissions: () => [{ granted: true }, null], CameraView: 'Camera' }
-mocks['expo-clipboard'] = {}
 const { default: App } = require('../src/App.tsx')
 const { TerminalPage } = require('../src/Terminal.tsx')
 const { Files, Git } = require('../src/Workspace.tsx')
@@ -570,3 +570,572 @@ for (const ack of [true, false])
       assert.equal(!!find('전송').props.disabled, false)
     }
   })
+
+test('desktop theme migration stays stable after saving and a PC device link explains the mobile QR', async () => {
+  const { savedTheme } = require('../src/ui.tsx')
+  for (const [old, current] of Object.entries({
+    Neutral: 'Charcoal',
+    Charcoal: 'Black',
+    Light: 'Paper',
+    Graphite: 'Ink',
+  })) {
+    assert.equal(savedTheme(old), current)
+    assert.equal(savedTheme(current, 2), current)
+  }
+  const client = new Client({
+    pair() {
+      throw Error('must not pair')
+    },
+  })
+  await assert.rejects(client.pair('worky://device/abc'), /휴대폰용 QR/)
+})
+test('terminal preserves RGB, indexed backgrounds, bold and wide Korean characters', async () => {
+  const { createTerminal } = require('../src/emulator.ts')
+  const { styledLines } = require('../src/terminalInput.ts')
+  const term = createTerminal(24, 4)
+  try {
+    await new Promise((resolve) => term.write('\x1b[1;38;2;17;34;51;48;5;196m가A\x1b[0mB', resolve))
+    const [row] = styledLines(term.buffer.active)
+    assert.equal(row[0].text, '가A')
+    assert.equal(row[0].color, '#112233')
+    assert.equal(row[0].bg, 'rgb(255,0,0)')
+    assert.ok(row[0].bold)
+    assert.equal(row[1].text, 'B')
+    assert.equal(row[1].color, undefined)
+  } finally {
+    term.dispose()
+  }
+})
+test('PC question uses option IDs and replaces an exclusive choice with a typed response', async (t) => {
+  const { DesktopAsk } = require('../src/DesktopChat.tsx')
+  let sent
+  const request = {
+    key: 'id',
+    here: true,
+    label: 'PC',
+    questions: [
+      {
+        id: 'which',
+        question: 'Which?',
+        options: [
+          { id: 'a', label: '첫째' },
+          { id: 'b', label: '둘째' },
+        ],
+        other: true,
+      },
+    ],
+  }
+  const { screen, tap, find } = await mount(
+    t,
+    React.createElement(DesktopAsk, { request, draft: draft(), busy: false, answer: (v) => (sent = v) }),
+  )
+  assert.ok(find('답변 보내기').props.disabled)
+  await tap('첫째')
+  await tap('둘째')
+  await tap('답변 보내기')
+  assert.deepEqual(sent.answers[0].options, ['b'])
+  await act(async () => screen.root.findByType('TextInput').props.onChangeText('custom'))
+  await tap('답변 보내기')
+  assert.deepEqual(sent.answers, [{ questionId: 'which', options: [], text: 'custom' }])
+})
+test('PC sleep only wakes in foreground, and does not send or overwrite a draft', async (t) => {
+  const d = draft(),
+    calls = []
+  d.text = 'unsent'
+  const client = {
+    api: async (...args) => {
+      calls.push(args)
+      return {}
+    },
+  }
+  const session = {
+    id: 'pc:sleep',
+    desktop: true,
+    agent: 'claude',
+    asleep: true,
+    resumable: true,
+    ready: false,
+    models: [],
+    queue: [],
+    pending: [],
+    messages: [],
+    steps: [],
+    model: 'pro',
+  }
+  const page = (foreground, changes = {}) =>
+    React.createElement(Chat, {
+      draft: d,
+      session: { ...session, ...changes },
+      client,
+      nav: { back() {} },
+      tree: { project: 'test' },
+      refresh: async () => {},
+      foreground,
+    })
+  const { update, find } = await mount(t, page(false))
+  const wait = async () =>
+    act(async () => {
+      await new Promise((r) => setTimeout(r, 405))
+    })
+  await wait()
+  assert.equal(calls.length, 0)
+  await update(page(true))
+  await wait()
+  await update(page(true))
+  await wait()
+  assert.deepEqual(calls, [['connect', { id: 'pc:sleep' }]])
+  await update(
+    page(true, {
+      asleep: false,
+      ready: true,
+      readable: true,
+      can: ['send'],
+      draftOnPc: true,
+      models: [{ id: 'pro', efforts: [] }],
+    }),
+  )
+  assert.ok(find('전송').props.disabled)
+  assert.equal(d.text, 'unsent')
+})
+test('Markdown code is copied without the fence and tool output stays collapsed until opened', async (t) => {
+  const { Timeline } = require('../src/Conversation.tsx')
+  let copied
+  const clipboard = mocks['expo-clipboard']
+  clipboard.setStringAsync = async (value) => {
+    copied = value
+  }
+  t.after(() => delete clipboard.setStringAsync)
+  const rows = [
+    { id: 'reply', text: '# Heading\n\n```ts\nconst x = 42\n```' },
+    { id: 'tool', title: 'Build', output: 'output', status: 'done', at: 1 },
+  ]
+  const { tap, screen } = await mount(t, React.createElement(Timeline, { rows, agent: 'codex' }))
+  await tap('코드 복사')
+  assert.equal(copied, 'const x = 42\n')
+  const output = () => screen.root.findAllByType('Text').some((n) => n.props.children === 'output')
+  assert.equal(output(), false)
+  await tap('Build · done')
+  assert.equal(output(), true)
+})
+test('PC account chooser filters by agent and reads usage for the selected account', async (t) => {
+  const { Accounts } = require('../src/Board.tsx')
+  const calls = [],
+    client = {
+      api: async (op, body) => {
+        calls.push([op, body])
+        return op === 'accounts'
+          ? {
+              accounts: [
+                { id: 'me', agent: 'codex', name: 'Current' },
+                { id: 'other', agent: 'claude' },
+              ],
+            }
+          : { primary: { usedPercent: 60 } }
+      },
+    }
+  let chosen
+  const { tap, screen } = await mount(
+    t,
+    React.createElement(Accounts, { client, agent: 'codex', choose: (id) => (chosen = id) }),
+  )
+  assert.equal(screen.root.findAllByType('Pressable').length, 2)
+  await tap('계정 선택')
+  await tap('사용량 확인')
+  assert.equal(chosen, 'me')
+  assert.deepEqual(calls.at(-1), ['usage', { account: 'me' }])
+})
+
+test('team changes target the displayed team and background boards suspend polling', async (t) => {
+  const { Board } = require('../src/Board.tsx')
+  const calls = []
+  const client = {
+    api: async (op, body) => {
+      calls.push({ op, ...body })
+      if (op === 'teamAction') return { queued: false }
+      const teams = [
+        { id: 'one', name: 'Alpha' },
+        { id: 'two', name: 'Beta' },
+      ]
+      return { teams, team: { id: body.team || 'one', members: [], items: [], status: 'open' }, runs: [] }
+    },
+  }
+  const page = (foreground) =>
+    React.createElement(Board, { client, nav: { back() {} }, tree: { cwd: 'p', branch: 'main' }, foreground })
+  const { screen, tap, update } = await mount(t, page(false))
+  assert.equal(calls.length, 0)
+  await update(page(true))
+  await tap('Beta')
+  await act(async () => screen.root.findByType('TextInput').props.onChangeText('Check'))
+  await tap('추가')
+  const req = calls.find((x) => x.op === 'teamAction')
+  assert.equal(req.team, 'two')
+  assert.equal(req.command.title, 'Check')
+  assert.match(req.command.id, /^[a-f0-9]{32}$/)
+})
+test('parallel task answer carries the displayed decision, generation and attempt', async (t) => {
+  const { Board } = require('../src/Board.tsx')
+  const calls = []
+  const client = {
+    api: async (op, body) => {
+      calls.push({ op, ...body })
+      if (op === 'board')
+        return { teams: [], runs: [{ id: 'run', title: 'Test', passed: 0, total: 1, status: 'running' }] }
+      if (op === 'runAnswer') return {}
+      return {
+        title: 'Test',
+        status: 'running',
+        tasks: [
+          {
+            id: 'job',
+            name: 'Job',
+            status: 'waiting_input',
+            attempt: { id: 'attempt', generation: 7, decision: { id: 'decision', question: 'next?' } },
+          },
+        ],
+      }
+    },
+  }
+  const { screen, tap, back, find } = await mount(
+    t,
+    React.createElement(Board, { client, nav: { back() {} }, tree: { cwd: 'p', branch: 'main' } }),
+  )
+  await tap('Test · 실행 중 · 0/1')
+  await act(async () => screen.root.findByType('TextInput').props.onChangeText('go'))
+  await tap('답변 보내기')
+  const req = calls.find((x) => x.op === 'runAnswer')
+  assert.deepEqual(
+    [req.run, req.task, req.decision, req.attempt, req.generation, req.choice],
+    ['run', 'job', 'decision', 'attempt', 7, 'go'],
+  )
+  await back()
+  assert.ok(find('Test · 실행 중 · 0/1'))
+})
+test('truncated permission opens a terminal and a plain refusal needs no comment', async (t) => {
+  const { DesktopAsk } = require('../src/DesktopChat.tsx')
+  const d = draft()
+  let accepted,
+    terminal = false
+  const render = (incomplete) =>
+    React.createElement(DesktopAsk, {
+      request: {
+        key: 'r',
+        here: true,
+        incomplete,
+        label: 'Command',
+        detail: 'partial',
+        options: [{ decision: 'deny', reply: true, id: 'no' }],
+      },
+      busy: false,
+      draft: d,
+      answer: (v) => (accepted = v),
+      terminal: () => (terminal = true),
+    })
+  const { tap, find, update } = await mount(t, render(true))
+  assert.equal(find('거절'), undefined)
+  await tap('터미널에서 답변')
+  assert.ok(terminal)
+  await update(render(false))
+  await tap('거절')
+  assert.equal(accepted.choice, 'no')
+  assert.equal(accepted.text, undefined)
+})
+test('project keeps its launch choice through PC disconnection and recovery', async (t) => {
+  const { Project } = require('../src/Home.tsx')
+  const calls = []
+  const client = {
+    api: async (op, body) => {
+      calls.push([op, body])
+      return { id: 'created' }
+    },
+  }
+  const page = (available) =>
+    React.createElement(Project, {
+      client,
+      tree: { cwd: 'project', project: 'P', branch: 'main' },
+      nav: { open() {}, back() {} },
+      prefs: { agent: 'codex' },
+      data: { list: [], features: available ? { agents: ['codex'] } : undefined },
+    })
+  const { tap, find, update } = await mount(t, page(true))
+  await update(page(false))
+  assert.ok(find('대화 시작').props.disabled)
+  await update(page(true))
+  await tap('대화 시작')
+  assert.equal(calls.at(-1)[0], 'pcCreate')
+  await tap('모바일 전용')
+  await update(page(false))
+  await update(page(true))
+  await tap('대화 시작')
+  assert.equal(calls.at(-1)[0], 'create')
+})
+test('team retry keeps its original id after another action and releases it on success', async (t) => {
+  const { Board } = require('../src/Board.tsx')
+  t.mock.method(rn.Alert, 'alert', () => {})
+  const commands = []
+  const client = {
+    api: async (op, body) => {
+      if (op === 'teamAction') {
+        commands.push(body.command)
+        if (commands.length === 1) throw Error('response lost')
+        return {}
+      }
+      return {
+        teams: [{ id: 't', name: 'team' }],
+        team: {
+          id: 't',
+          me: 'me',
+          status: 'open',
+          members: [],
+          items: [{ id: 'one', title: 'work', state: 'open' }],
+        },
+        runs: [],
+      }
+    },
+  }
+  const { screen, tap } = await mount(
+    t,
+    React.createElement(Board, { client, tree: { cwd: 'p', branch: 'main' }, nav: { back() {} } }),
+  )
+  const enter = () => act(async () => screen.root.findByType('TextInput').props.onChangeText('task'))
+  await enter()
+  await tap('추가')
+  await tap('내가 맡기')
+  await tap('추가')
+  assert.equal(commands[0].id, commands[2].id)
+  assert.notEqual(commands[0].id, commands[1].id)
+  await enter()
+  await tap('추가')
+  assert.notEqual(commands[0].id, commands[3].id)
+})
+test('PC interrupt follows required main and terminal-only asks and stale handoff never navigates', async (t) => {
+  const d = draft(),
+    pages = []
+  let release
+  const client = {
+    api: async () =>
+      new Promise((resolve) => {
+        release = resolve
+      }),
+  }
+  t.mock.method(rn.Alert, 'alert', (_title, _body, buttons) => buttons.at(-1).onPress())
+  const session = {
+    id: 'pc:one',
+    terminalId: 'one',
+    desktop: true,
+    agent: 'claude',
+    ready: true,
+    busy: true,
+    runId: 'turn',
+    can: ['interrupt'],
+    readable: true,
+    models: [],
+    queue: [],
+    messages: [],
+    steps: [],
+    model: '',
+  }
+  const page = (props) =>
+    React.createElement(Chat, {
+      session: { ...session, pending: [{ key: 'r', native: true, here: true, label: 'request', ...props }] },
+      tree: { cwd: 'project', project: 'P' },
+      client,
+      draft: d,
+      nav: { go: (p) => pages.push(p), back() {} },
+      pty: true,
+      refresh: async () => {},
+    })
+  const { tap, find, update } = await mount(t, page({}))
+  assert.ok(find('중지').props.disabled)
+  await update(page({ taskId: 'child', here: false }))
+  assert.ok(find('중지').props.disabled)
+  await update(page({ taskId: 'child' }))
+  assert.ok(!find('중지').props.disabled)
+  await tap('터미널')
+  assert.ok(release)
+  await update(null)
+  await act(async () => release({}))
+  assert.deepEqual(pages, [])
+})
+test('Codex account panel offers usage without moving an existing conversation', async (t) => {
+  const client = { api: async () => ({ accounts: [{ id: 'two', agent: 'codex', name: 'Other' }] }) }
+  const session = {
+    id: 'pc:one',
+    desktop: true,
+    agent: 'codex',
+    account: 'one',
+    canMoveAccount: true,
+    limited: true,
+    ready: true,
+    readable: true,
+    models: [],
+    queue: [],
+    messages: [],
+    steps: [],
+    pending: [],
+    model: '',
+  }
+  const { tap, find } = await mount(
+    t,
+    React.createElement(Chat, {
+      session,
+      accounts: true,
+      draft: draft(),
+      client,
+      tree: { project: 'P' },
+      nav: { back() {} },
+      refresh: async () => {},
+    }),
+  )
+  await tap('계정 및 사용량')
+  assert.ok(find('사용량 확인'))
+  assert.equal(find('계정 선택'), undefined)
+})
+
+test('PC answer drafts survive a disconnected view and clear only after authoritative resolution', async (t) => {
+  const d = draft()
+  d.answers.set('q', new Map([['text:x', 'reply']]))
+  const page = (readable, offline) =>
+    React.createElement(Chat, {
+      draft: d,
+      nav: { back() {} },
+      tree: { project: 'p' },
+      client: {},
+      refresh: async () => {},
+      session: {
+        id: 'pc:1',
+        desktop: true,
+        ready: true,
+        agent: 'codex',
+        readable,
+        offline,
+        models: [],
+        queue: [],
+        messages: [],
+        steps: [],
+        pending: [],
+        model: '',
+      },
+    })
+  const { update } = await mount(t, page(false, true))
+  await update(page(false, false))
+  assert.equal(d.answers.get('q').get('text:x'), 'reply')
+  await update(page(true, false))
+  assert.equal(d.answers.has('q'), false)
+})
+test('parallel history can advance a page and go back to the newest', async (t) => {
+  const { Board } = require('../src/Board.tsx')
+  const client = {
+    api: async (op, p) => ({
+      teams: [],
+      runs: [{ id: 'r', status: 'running', title: p.before ? 'Older' : 'Latest', total: 1, passed: 0 }],
+      next: p.before ? undefined : 17,
+    }),
+  }
+  const { tap, find } = await mount(
+    t,
+    React.createElement(Board, { client, nav: { back() {} }, tree: { cwd: 'p', branch: 'main' } }),
+  )
+  await tap('이전 작업')
+  assert.ok(find('Older · 실행 중 · 0/1'))
+  await tap('더 최근 작업')
+  assert.ok(find('Latest · 실행 중 · 0/1'))
+})
+test('resuming a held queue forwards the accepted session to activity tracking', async (t) => {
+  const d = draft(),
+    accepted = []
+  const session = {
+    id: 'm',
+    agent: 'codex',
+    limited: true,
+    ready: true,
+    models: [],
+    queue: [{ id: 'a', text: 'next' }],
+    messages: [],
+    steps: [],
+    pending: [],
+    model: '',
+  }
+  const client = {
+    api: async (op, args) => {
+      assert.equal(op, 'resumeQueue')
+      assert.equal(args.key, 'a')
+      return { ...session, busy: true }
+    },
+  }
+  const { tap } = await mount(
+    t,
+    React.createElement(Chat, {
+      session,
+      client,
+      draft: d,
+      tree: { project: 'P' },
+      nav: { back() {} },
+      refresh: async () => {},
+      sent: (r) => accepted.push(r),
+    }),
+  )
+  await tap('보류된 예약 재개')
+  assert.equal(accepted[0].busy, true)
+})
+
+test('PC composer keeps separate drafts for conversations sharing the same terminal', async (t) => {
+  const api = Client.prototype.api
+  let conversation = 'A'
+  t.mock.method(Client.prototype, 'api', async function (op, args) {
+    const r = await api.call(this, op, args)
+    if (op === 'sync' && r.active)
+      r.active = {
+        ...r.active,
+        desktop: true,
+        readable: true,
+        conversation,
+        terminalId: 'shared',
+        can: ['send'],
+      }
+    return r
+  })
+  const { tap, back, screen } = await mount(t, React.createElement(App))
+  await tap('예시 대화 둘러보기')
+  const open = () => tap('한글 입력 오류 수정')
+  const editor = () => screen.root.findAllByType('TextInput').find((n) => n.props.maxLength === 16000)
+  await open()
+  await act(async () => editor().props.onChangeText('only A'))
+  await back()
+  conversation = 'B'
+  await open()
+  assert.equal(editor().props.value, '')
+  await back()
+  conversation = 'A'
+  await open()
+  assert.equal(editor().props.value, 'only A')
+})
+test('expired Claude limit readings are hidden', async (t) => {
+  const { Accounts } = require('../src/Board.tsx')
+  const client = {
+    api: async (op) =>
+      op === 'accounts'
+        ? { accounts: [{ id: 'claude', agent: 'claude' }] }
+        : { at: '2026-01-01T00:00:00Z', primary: { usedPercent: 100, resetsAt: 1234 } },
+  }
+  const { screen, tap } = await mount(t, React.createElement(Accounts, { client }))
+  await tap('사용량 확인')
+  assert.ok(screen.root.findAllByType('Text').some((n) => n.props.children === '사용량 정보가 없어요.'))
+})
+test('Claude usage expires while its panel stays open without a parent refresh', async (t) => {
+  const { Accounts } = require('../src/Board.tsx')
+  const client = {
+    api: async (op) =>
+      op === 'accounts'
+        ? { accounts: [{ id: 'claude', agent: 'claude' }] }
+        : { primary: { usedPercent: 100, resetsAt: Date.now() + 150 } },
+  }
+  const { screen, tap } = await mount(t, React.createElement(Accounts, { client }))
+  await tap('사용량 확인')
+  const expired = () =>
+    screen.root.findAllByType('Text').some((n) => n.props.children === '사용량 정보가 없어요.')
+  assert.equal(expired(), false)
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 225))
+  })
+  assert.equal(expired(), true)
+})

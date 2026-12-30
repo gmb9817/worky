@@ -37,8 +37,12 @@ export function queryReplies(screen, offsets, head, send) {
 export function summary(session) {
   const status = session.removed
     ? '닫힘'
-    : session.status === 'exited'
-      ? '종료' + (session.exitCode == null ? '' : ' · ' + session.exitCode)
-      : { working: '작업 중', waiting: '답변 필요', done: '완료' }[session.state] || '실행 중'
+    : session.asleep
+      ? '절전'
+      : session.limited
+        ? '사용 한도 도달'
+        : session.status === 'exited'
+          ? '종료' + (session.exitCode == null ? '' : ' · ' + session.exitCode)
+          : { working: '작업 중', waiting: '답변 필요', done: '완료' }[session.state] || '실행 중'
   return [session.title || session.name, status, session.model].filter(Boolean).join(' · ')
 }

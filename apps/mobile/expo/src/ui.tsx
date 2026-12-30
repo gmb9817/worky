@@ -15,35 +15,59 @@ import {
 } from 'react-native'
 import Feather from '@expo/vector-icons/Feather'
 const dark = {
-  bg: '#15181c',
-  panel: '#1b1e23',
-  raised: '#272c32',
-  line: '#30353d',
-  ink: '#f2f3f5',
-  muted: '#adb5c1',
-  accent: '#6be2cc',
-  tint: '#203632',
-  on: '#0e2924',
-  red: '#ff8990',
-  gold: '#ffbe57',
+  bg: '#18171b',
+  panel: '#131216',
+  raised: '#222127',
+  line: '#343239',
+  ink: '#f1eff5',
+  muted: '#a19eab',
+  accent: '#8fbdf5',
+  tint: '#253244',
+  on: '#171619',
+  red: '#f08a83',
+  gold: '#ffbd7d',
+  key: '#f7f6f9',
 }
 export const themes = {
-  Graphite: dark,
-  Neutral: { ...dark, bg: '#191919', panel: '#212121', raised: '#303030', line: '#393939' },
-  Charcoal: { ...dark, bg: '#08090b', panel: '#111318', raised: '#202329', line: '#292d32' },
-  Light: {
-    bg: '#fff',
-    panel: '#f6f7f9',
-    raised: '#eceef1',
-    line: '#dde0e5',
-    ink: '#15181b',
-    muted: '#515862',
-    accent: '#006c5a',
-    tint: '#e2f4ef',
-    on: '#fff',
-    red: '#bd3447',
-    gold: '#965400',
+  Ink: dark,
+  Charcoal: {
+    ...dark,
+    bg: '#171716',
+    panel: '#121211',
+    raised: '#212120',
+    ink: '#efeeeb',
+    muted: '#a09f9a',
+    line: '#343430',
   },
+  Black: {
+    ...dark,
+    bg: '#060607',
+    panel: '#000000',
+    raised: '#17171a',
+    ink: '#f0eff2',
+    muted: '#9c9aa4',
+    line: '#2a2a2d',
+  },
+  Paper: {
+    bg: '#fdfcf9',
+    panel: '#f4f2ec',
+    raised: '#f0eee7',
+    line: '#dedbd4',
+    ink: '#1b1a1e',
+    muted: '#625f69',
+    accent: '#2b6cc4',
+    tint: '#e5eff9',
+    on: '#fdfcf9',
+    red: '#b8372e',
+    gold: '#a8650a',
+    key: '#1f1d23',
+  },
+}
+export function savedTheme(value: unknown, version?: number): keyof typeof themes {
+  if (!version && value === 'Charcoal') return 'Black'
+  if (value === 'Light') return 'Paper'
+  if (value === 'Neutral') return 'Charcoal'
+  return typeof value === 'string' && Object.hasOwn(themes, value) ? (value as keyof typeof themes) : 'Ink'
 }
 export const Palette = createContext(dark)
 export const useColors = () => useContext(Palette)
@@ -132,7 +156,7 @@ export function Button({
           borderRadius: 14,
           justifyContent: 'center',
           paddingHorizontal: only ? 8 : 12,
-          backgroundColor: primary ? c.accent : active ? c.tint : only ? 'transparent' : c.raised,
+          backgroundColor: primary ? c.key : active ? c.tint : only ? 'transparent' : c.raised,
           opacity: disabled ? 0.38 : pressed ? 0.65 : 1,
         },
         style,

@@ -44,10 +44,10 @@ export async function connect({ url, tokenFile }, notify, closed) {
       ws.onopen = resolve
       ws.onerror = () => reject(Error('PC에서 workyd 실행 상태를 확인하세요.'))
     })
-    await ask('hello', {
+    const hello = await ask('hello', {
       token, protocol: { min: 1, max: 1 }, client: { name: 'worky-mobile', version: '0.1.0' },
     })
-    return { ws, ask }
+    return { ws, ask, hello }
   } catch (error) {
     ws.close()
     throw error

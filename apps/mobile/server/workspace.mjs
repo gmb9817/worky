@@ -14,6 +14,7 @@ const key = (cwd) => process.platform === 'win32' ? path.normalize(cwd).toLowerC
 export class Workspace {
   watches = new Map()
   titles = new Map()
+  treeInfo = new Map()
   jobs = new Map()
   active = new Map()
   constructor(config, changed) {
@@ -40,11 +41,15 @@ export class Workspace {
       const reset = () => {
         if (this.link !== link) return
         this.link = null
+        this.hello = null
+        this.onDisconnect?.()
         this.loaded = false
         this.watches.clear()
         this.retryAt = Date.now() + 10000
       }
       const link = connect(this.config, (msg) => {
+        if (this.link !== link) return
+        this.onEvent?.(msg)
         if (msg.event === 'git.changed') {
           for (const item of this.watches.values())
             if (item.watch === msg.data.watch) item.version = randomUUID()
@@ -54,7 +59,8 @@ export class Workspace {
       this.link = link
       link.catch(reset)
     }
-    const { ask } = await this.link
+    const { ask, hello } = await this.link
+    this.hello = hello
     return ask(method, params, timeout)
   }
   metadata(force = false) {
@@ -66,9 +72,13 @@ export class Workspace {
     this.loading = true
     this.rpc('project.list', {}).then(({ projects }) => {
       this.loaded = true
-      const titles = new Map()
+      const titles = new Map(), info = new Map()
       for (const project of projects)
-        for (const tree of project.worktrees || []) if (tree.title) titles.set(key(tree.path), tree.title)
+        for (const tree of project.worktrees || []) {
+          info.set(key(tree.path), { projectId: project.id, foreign: !!tree.foreign })
+          if (tree.title) titles.set(key(tree.path), tree.title)
+        }
+      this.treeInfo = info
       this.titles = titles
       this.changed()
     }).catch(() => { this.retryAt = Date.now() + 15000 }).finally(() => {
@@ -80,7 +90,7 @@ export class Workspace {
     })
   }
   describe(trees) {
-    return trees.map((tree) => ({ ...tree, title: this.titles.get(key(tree.cwd)) || '' }))
+    return trees.map((tree) => ({ ...tree, ...this.treeInfo.get(key(tree.cwd)), title: this.titles.get(key(tree.cwd)) || '' }))
   }
   watch(cwd) {
     if (!this.config.enabled || this.closed || this.retryAt > Date.now()) return null

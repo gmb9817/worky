@@ -28,7 +28,7 @@ export class Session {
       const count = data.interrupted.queued
       const text = 'PC 연결이 종료되어 마지막 작업의 완료 여부를 확인할 수 없어요.' +
         (count ? ' 대기 중이던 예약 ' + count + '건은 자동 실행되지 않아요.' : '')
-      this.messages = [...this.messages, { text }]
+      this.messages = [...this.messages, { text, at: Date.now() }]
     }
   }
   snapshot() {
@@ -41,7 +41,7 @@ export class Session {
       cwd,
       remote,
       accepted: this.accepted.slice(),
-      ...(this.busy ? { interrupted: { queued: this.queue.length } } : {}),
+      ...(this.busy || this.queue.length ? { interrupted: { queued: this.queue.length } } : {}),
       model,
       effort,
       messages: messages.slice(-200),
@@ -61,6 +61,7 @@ export class Session {
       busy,
       version,
       ready: !!this.driver,
+      limited: !!this.limited,
       waiting: pending.length,
       last: this.messages.at(-1)?.text?.slice(0, 150),
       ...(detail
@@ -71,7 +72,7 @@ export class Session {
             pending,
             runId: this.runId,
             accepted: this.accepted.slice(),
-            queue: this.queue.map(({ id, text, effort }) => ({ id, text, effort })),
+            queue: this.queue.map(({ id, text, effort, retry }) => ({ id, text, effort, retry })),
             steer: !!this.driver?.steer,
           }
         : {}),
@@ -153,6 +154,7 @@ export class Session {
   }
   async submit(input) {
     if (!this.driver) throw Error('연결을 먼저 복구하세요.')
+    if (this.limited && this.queue.length) throw Error('보류된 예약을 재개하거나 취소하세요.')
     if (this.choosing) throw Error('모델 변경이 끝난 뒤 전송하세요.')
     const { model, effort, text, photo, mode } = input
     if (mode === 'steer' || mode === 'queue') this.checkRun(input.runId)
@@ -180,13 +182,19 @@ export class Session {
     if (mode !== 'start') throw Error('현재 작업이 끝났어요. 다시 확인 후 전송하세요.')
     await this.start(m, false)
   }
+  async resumeQueue(key) {
+    if(!this.driver || this.busy || this.choosing || !this.limited || !this.queue.length || key !== this.queue[0].id) throw Error("예약 상태가 바뀌었어요.")
+    await this.start(this.queue.shift(), true)
+  }
   async start(m, queued) {
+    this.limited = false
     const driver = this.driver
     this.busy = true
     this.runId = m.id
     this.starting = m.id
     this.stopping = false
     const entry = this.message(m)
+    this.activeReservation = queued ? { message: m, entry } : null
     try {
       // ACP only advertises the current model's thought levels. Reserve this
       // turn before switching models so no other send can pass it in the queue.
@@ -219,6 +227,7 @@ export class Session {
     return entry
   }
   append(entry) {
+    entry.at = Date.now()
     this.messages.push(entry)
     if (this.messages.length > 200) this.messages.splice(0, this.messages.length - 200)
   }
@@ -297,12 +306,26 @@ export class Session {
   }
   finish(error) {
     if (!this.busy) return
+    const reservation = this.activeReservation
+    this.activeReservation = null
     this.busy = false
     this.runId = undefined
     this.starting = false
     this.pending = []
     this.listeners.clear()
     this.steps = this.steps.slice(-100)
+    if (!this.stopping && error && /usage.?limit|rate.?limit|insufficient.?quota|quota exceeded|resource.?exhausted|한도 초과/i.test(String(error))) {
+      if (reservation) {
+        // Keep the original payload (including any photo) at the head. A new
+        // key prevents a delayed retry of the last resume from starting it.
+        this.queue.unshift({ ...reservation.message, id: randomUUID(), retry: true })
+        if (this.messages.at(-1) === reservation.entry) this.messages.pop()
+      }
+      this.limited = true
+      this.reply(String(error) + (this.queue.length ? ' · 예약을 보류했어요.' : ''))
+      this.touch()
+      return
+    }
     if (error || this.stopping) {
       this.reply((error || '작업 중지') + (this.queue.length ? ' · 예약된 요청도 취소됐어요.' : ''))
       this.queue = []

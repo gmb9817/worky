@@ -1,21 +1,32 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { FlatList, ScrollView, View } from 'react-native'
+import { Text, FlatList, ScrollView, View } from 'react-native'
 import { toByteArray } from 'base64-js'
 import { createTerminal } from './emulator'
 import { queryReplies, summary } from './core/pty.mjs'
-import { visibleLines, fitsInput } from './terminalInput'
+import { styledLines, type Span, fitsInput } from './terminalInput'
 import { useInnerBack } from './ui'
 import { Client, type Tree, ApiError } from './protocol'
 import type { Nav } from './App'
 import { Button, Field, Header, Page, s, Txt, useTask, useColors, mono, confirm, fail } from './ui'
 
-type Shell = { id: string; title?: string; name: string; cols: number; rows: number; status: string }
+type Shell = {
+  id: string
+  title?: string
+  name: string
+  cols: number
+  rows: number
+  status: string
+  managed?: boolean
+  asleep?: boolean
+  limited?: boolean
+  conversation?: boolean
+}
 type Attachment = { id: string; head: number; session: Shell }
 type Reply = { offset: number; data: string }
 type Frame = { type: string; cols: number; rows: number; offset: number; payload?: string }
 type Result = { events: Frame[]; exited: boolean; removed: boolean; info: Partial<Shell> }
-type Props = { client: Client; nav: Nav; tree: Tree; foreground: boolean }
-export function TerminalPage({ client, nav, tree, foreground }: Props) {
+type Props = { client: Client; nav: Nav; tree: Tree; foreground: boolean; initial?: string }
+export function TerminalPage({ client, nav, tree, foreground, initial }: Props) {
   const [list, setList] = useState<Shell[]>([]),
     [view, setView] = useState<Attachment>()
   const { run, busy } = useTask(),
@@ -39,7 +50,8 @@ export function TerminalPage({ client, nav, tree, foreground }: Props) {
   }
   useEffect(() => {
     live.current = true
-    load()
+    if (initial) attach(initial)
+    else load()
     return () => {
       live.current = false
     }
@@ -82,7 +94,7 @@ function Console({
   foreground: boolean
   back: () => void
 }) {
-  const [lines, show] = useState<string[]>([]),
+  const [lines, show] = useState<Span[][]>([]),
     [input, set] = useState(''),
     [size, zoom] = useState(13)
   const [state, update] = useState({
@@ -99,7 +111,7 @@ function Console({
   const [uncertain, setUncertain] = useState(false)
   const writePending = useRef(false)
   const send = useRef<(input?: string, typed?: boolean) => void>(() => {}),
-    list = useRef<FlatList<string>>(null),
+    list = useRef<FlatList<Span[]>>(null),
     follow = useRef(true)
   const viewId = view.id
   const attached = useRef(true)
@@ -171,7 +183,7 @@ function Console({
           }
           if (r.events.length) {
             const buffer = term.buffer.active
-            show(visibleLines(buffer))
+            show(styledLines(buffer))
           }
           setReady(true)
           update({
@@ -251,7 +263,22 @@ function Console({
                 color="#e5ebef"
                 style={{ fontFamily: mono, fontSize: size, lineHeight: size + 4 }}
               >
-                {item}
+                {item.length
+                  ? item.map((v, i) => (
+                      <Text
+                        key={i}
+                        style={{
+                          color: v.color || '#e5ebef',
+                          backgroundColor: v.bg,
+                          fontWeight: v.bold ? '700' : '400',
+                          fontStyle: v.italic ? 'italic' : 'normal',
+                          textDecorationLine: v.underline ? 'underline' : 'none',
+                        }}
+                      >
+                        {v.text}
+                      </Text>
+                    ))
+                  : ' '}
               </Txt>
             )}
           />
@@ -268,14 +295,27 @@ function Console({
         )}
         {ready && state.exited && !state.removed && !failed ? (
           <Button
-            label="다시 실행"
-            disabled={busy}
+            label={
+              state.info.managed
+                ? '병렬 작업에서 재시도'
+                : state.info.asleep
+                  ? '깨우기'
+                  : state.info.conversation
+                    ? '대화 이어가기'
+                    : '다시 실행'
+            }
+            disabled={busy || !!state.info.managed}
             onPress={() =>
-              confirm('이전 명령을 다시 실행할까요?', summary(view.session), () =>
-                run(async () => {
-                  await client.api('termRestart', { viewId })
-                  send.current()
-                }),
+              confirm(
+                state.info.asleep || state.info.conversation
+                  ? '기존 대화를 이어갈까요?'
+                  : '이전 명령을 다시 실행할까요?',
+                summary(state.info),
+                () =>
+                  run(async () => {
+                    await client.api('termRestart', { viewId })
+                    send.current()
+                  }),
               )
             }
           />

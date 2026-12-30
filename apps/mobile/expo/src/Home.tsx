@@ -11,6 +11,7 @@ import {
 } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import * as Clipboard from 'expo-clipboard'
+import { Accounts } from './Board'
 import { agents, Client, type Bridge, type Agent, type Snapshot, type Tree, type Session } from './protocol'
 import {
   Button,
@@ -64,10 +65,7 @@ export function Pair({ bridge, join }: { bridge: Bridge | null; join: (client: C
     >
       <View style={{ gap: 16, width: '100%', maxWidth: 430, alignSelf: 'center' }}>
         <View style={s.row}>
-          <Image
-            source={require('../assets/icon.png')}
-            style={{ width: 44, height: 44, borderRadius: 12 }}
-          />
+          <Image source={require('../assets/icon.png')} style={{ width: 44, height: 44, borderRadius: 12 }} />
           <Txt bold style={{ fontSize: 22, lineHeight: 28 }}>
             Worky
           </Txt>
@@ -147,8 +145,16 @@ export function Home({
   prefs,
   save,
   id,
+  lastWaiting,
   sample,
-}: Common & SettingsProps & { projects: boolean; refresh: () => void; id: string; sample: boolean }) {
+}: Common &
+  SettingsProps & {
+    projects: boolean
+    refresh: () => void
+    id: string
+    lastWaiting?: string
+    sample: boolean
+  }) {
   const c = useColors(),
     [query, setQuery] = useState(''),
     [filter, setFilter] = useState(0),
@@ -158,7 +164,7 @@ export function Home({
   const matches = (...parts: (string | undefined)[]) =>
     parts.join(' ').toLowerCase().includes(query.trim().toLowerCase())
   const all = data.list.filter((x) =>
-    matches(x.name, x.last, x.agent, tree(x.cwd)?.project, tree(x.cwd)?.branch),
+    matches(x.name, x.last, x.agent, x.model, x.effort, tree(x.cwd)?.project, tree(x.cwd)?.branch),
   )
   const rows = all
     .filter((x) => [true, x.waiting, x.busy, star(x.id)][filter])
@@ -168,6 +174,11 @@ export function Home({
         Number(star(b.id)) - Number(star(a.id)) ||
         b.updated - a.updated,
     )
+  const used = new Set(data.list.filter((x) => x.ready || x.asleep || x.busy).map((x) => x.cwd))
+  const unused = (t: Tree) => !!t.foreign && !used.has(t.cwd)
+  const shown = data.trees.filter((t) => matches(t.project, t.branch, t.title))
+  const [expanded, expand] = useState(false)
+  const waiting = all.filter((x) => x.waiting)
   const create = () => nav.go({ page: 'projects' })
   return (
     <>
@@ -204,8 +215,8 @@ export function Home({
       )}
       {projects ? (
         <Page>
-          {data.trees
-            .filter((x) => matches(x.project, x.branch, x.title))
+          {shown
+            .filter((t) => !unused(t) || !!query.trim())
             .map((t) => (
               <Pressable key={t.cwd} onPress={() => nav.go({ page: 'project', tree: t })}>
                 <Panel>
@@ -214,6 +225,25 @@ export function Home({
                 </Panel>
               </Pressable>
             ))}
+          {!query.trim() && shown.some(unused) && (
+            <>
+              <Button
+                label={'미사용 워크트리 ' + shown.filter(unused).length}
+                icon={expanded ? 'chevron-up' : 'chevron-down'}
+                onPress={() => expand(!expanded)}
+              />
+              {expanded &&
+                shown
+                  .filter(unused)
+                  .map((t) => (
+                    <Button
+                      key={t.cwd}
+                      label={[t.project, t.branch, t.title].filter(Boolean).join(' · ')}
+                      onPress={() => nav.go({ page: 'project', tree: t })}
+                    />
+                  ))}
+            </>
+          )}
           {!data.trees.length && <Txt small>PC의 모바일 연결에서 프로젝트를 선택하세요.</Txt>}
         </Page>
       ) : (
@@ -241,6 +271,22 @@ export function Home({
               />
             </ScrollView>
           </View>
+          {!!waiting.length && (
+            <Button
+              label={
+                waiting.length === 1
+                  ? '답변하기 · ' + waiting[0].name
+                  : '다음 답변 요청 · ' + waiting.length + '건'
+              }
+              active
+              icon="message-square"
+              onPress={() =>
+                nav.open(
+                  waiting[(waiting.findIndex((x) => x.id === (id || lastWaiting)) + 1) % waiting.length].id,
+                )
+              }
+            />
+          )}
           <FlatList
             data={rows}
             keyExtractor={(x) => x.id}
@@ -280,9 +326,24 @@ export function Home({
                     >
                       <View style={s.row}>
                         <Txt small color={x.waiting ? c.gold : x.busy ? c.accent : c.muted}>
-                          {x.waiting ? '답변 필요' : x.busy ? '진행 중' : x.ready ? '대기 중' : '종료됨'}
+                          {x.offline
+                            ? 'PC 연결 끊김'
+                            : x.waiting
+                              ? '답변 필요'
+                              : x.limited
+                                ? '한도 도달'
+                                : x.asleep
+                                  ? '절전'
+                                  : x.busy
+                                    ? '진행 중'
+                                    : x.ready
+                                      ? '대기 중'
+                                      : x.resumable
+                                        ? '이어가기 가능'
+                                        : '종료됨'}
                         </Txt>
                         <Txt small style={s.flex} lines={1}>
+                          {x.desktop ? 'PC · ' : ''}
                           {agents[x.agent]} · {t?.project}
                         </Txt>
                         <Txt small>{new Date(x.updated).toLocaleDateString()}</Txt>
@@ -295,6 +356,9 @@ export function Home({
                           {x.name}
                         </Txt>
                       </View>
+                      <Txt small lines={1}>
+                        {[t?.branch, x.model, x.effort].filter(Boolean).join(' · ')}
+                      </Txt>
                       <Txt small lines={2}>
                         {x.last || t?.branch}
                       </Txt>
@@ -350,8 +414,13 @@ export function Project({
   nav,
   prefs,
 }: Common & { tree: Tree; client: Client; prefs: Preferences }) {
+  const c = useColors()
+  const [account, pick] = useState(''),
+    [shared, share] = useState(() => !!data.features?.agents.includes(prefs.agent))
   const [agent, set] = useState(prefs.agent),
     { busy, run } = useTask()
+  const supported = !!data.features?.agents.includes(agent),
+    unavailable = shared && (!supported || (!!account && !data.features?.accounts))
   const live = useRef(true)
   useEffect(() => {
     live.current = true
@@ -365,19 +434,49 @@ export function Project({
       <Page>
         <Panel>
           <Txt bold>새 대화</Txt>
-          <AgentPicker agent={agent} select={set} />
+          <AgentPicker
+            agent={agent}
+            select={(a) => {
+              if (a === agent) return
+              set(a)
+              share(!!data.features?.agents.includes(a))
+              pick('')
+            }}
+          />
+          {(supported || shared) && (
+            <View style={s.wrap}>
+              <Button active={shared} label="PC와 공유" onPress={() => share(true)} />
+              <Button active={!shared} label="모바일 전용" onPress={() => share(false)} />
+            </View>
+          )}
+          {unavailable && (
+            <Txt color={c.gold}>PC 공유를 사용할 수 없어요. 다시 연결하거나 모바일 전용을 선택하세요.</Txt>
+          )}
+          {shared && data.features?.accounts && (
+            <>
+              <Button label="PC 기본 계정" active={!account} onPress={() => pick('')} />
+              <Accounts client={client} agent={agent} selected={account} choose={pick} />
+            </>
+          )}
           <Button
             primary
             label={busy ? '시작 중…' : '대화 시작'}
-            disabled={busy}
+            disabled={busy || unavailable}
             onPress={() =>
               run(async () => {
-                const session = await client.api<Session>('create', { agent, cwd: tree.cwd })
+                const session = await client.api<Session>(shared ? 'pcCreate' : 'create', {
+                  agent,
+                  cwd: tree.cwd,
+                  account: shared ? account : undefined,
+                })
                 if (live.current) nav.open(session.id)
               })
             }
           />
         </Panel>
+        {(data.features?.teams || data.features?.runs) && (
+          <Button label="팀 및 병렬 작업" icon="users" onPress={() => nav.go({ page: 'board', tree })} />
+        )}
         <Txt bold>워크트리</Txt>
         <Button icon="folder" label="파일" onPress={() => nav.go({ page: 'files', tree })} />
         <Button icon="file-text" label="전체 변경 검토" onPress={() => nav.go({ page: 'changes', tree })} />
@@ -452,6 +551,7 @@ export function Settings({
             }
           />
         </Panel>
+        {data.features?.accounts && <Accounts client={client} />}
         <Txt bold>테마</Txt>
         <View style={s.wrap}>
           {(Object.keys(themes) as Preferences['theme'][]).map((theme) => (

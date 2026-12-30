@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile, readFile } from 'node:fs/promi
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
+import { Companion } from '../server/companion.mjs'
 import { Workspace } from '../server/workspace.mjs'
 import { Terminals } from '../server/worky.mjs'
 import { bridge } from '../server/host.mjs'
@@ -175,4 +176,34 @@ test('worktree titles, Git watch, stage, discard, commit, local branches and loc
   assert.equal((await call(key, { op: 'gitStatus', cwd: dir })).status, 400)
   const snapshot = await (await call(key, { op: 'gitStatus', cwd })).json()
   assert.equal(snapshot.branch, 'topic')
+})
+
+test('phone reads local workyd capabilities, accounts, runs and an isolated team board', options, async (t) => {
+  const { cwd, start } = await fixture(t)
+  const { workspace } = await start()
+  const { project } = await workspace.rpc('project.add', { path: cwd })
+  const pc = new Companion(workspace, () => [{ cwd }], () => {})
+  t.after(() => pc.dispose())
+  await pc.refresh()
+  assert.ok(pc.features()?.accounts)
+  assert.ok(pc.features()?.teams)
+  assert.ok(pc.features()?.runs)
+  assert.ok(Array.isArray(await pc.accounts()))
+  assert.deepEqual(pc.list(), [])
+  const { team } = await workspace.rpc('team.create', { projectId: project.id, name: 'Fixture', as: 'Test' })
+  const board = () => pc.board({ op: 'board', cwd, team: team.id })
+  const empty = await board()
+  assert.deepEqual(empty.runs, [])
+  assert.deepEqual(empty.team.items, [])
+  const add = { kind: 'add', id: '1'.repeat(32), title: '할 일' }
+  const change = command => pc.board({ op: 'teamAction', cwd, team: team.id, command })
+  await change(add)
+  await change(add)
+  await change({kind:'claim',id:'2'.repeat(32),itemId:add.id,branch:'main'})
+  await change({kind:'note',id:'3'.repeat(32),itemId:add.id,text:'확인'})
+  await change({kind:'done',id:'4'.repeat(32),itemId:add.id})
+  const result = await board()
+  assert.equal(result.team.items.length, 1)
+  assert.equal(result.team.items[0].state, 'done')
+  assert.equal(result.team.items[0].notes[0].text, '확인')
 })

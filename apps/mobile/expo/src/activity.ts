@@ -32,7 +32,8 @@ export class Activity {
       ? (id) => {
           // A queued message in a busy session does not start another session.
           let expected = 1
-          for (const item of this.sessions.values()) if (item.id !== id && item.busy) expected++
+          for (const item of this.sessions.values())
+            if (item.id !== id && (item.busy || item.monitorPending)) expected++
           return expected
         }
       : undefined
@@ -45,7 +46,7 @@ export class Activity {
     return this.publish()
   }
   sent(session: Session, instance?: string) {
-    if (instance !== this.instance || !session.busy) return
+    if (instance !== this.instance || (!session.busy && !session.monitorPending)) return
     const old = this.sessions.get(session.id)
     if (!old || (old.version ?? -1) > (session.version ?? -1)) return
     this.sessions.set(session.id, session)
@@ -58,7 +59,7 @@ export class Activity {
     let running = 0,
       waiting = 0
     for (const item of this.sessions.values()) {
-      if (item.busy) running++
+      if (item.busy || item.monitorPending) running++
       if (item.waiting) waiting++
     }
     const now = Date.now()

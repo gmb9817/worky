@@ -507,9 +507,11 @@ export class Claude {
   }
   async consume(run, release) {
     const c = this.ctx
+    let limited = false
     let error = 'Claude 작업 결과를 받기 전에 연결이 종료됐어요.'
     for await (const ev of run) {
       if (ev.session_id) c.remote = ev.session_id
+      if (ev.type === 'assistant') limited = ev.error === 'rate_limit'
       if (ev.type === 'assistant')
         for (const b of ev.message.content) {
           if (b.type === 'text') c.reply(b.text)
@@ -525,7 +527,7 @@ export class Claude {
               typeof b.content === 'string' ? b.content : '',
             )
       if (ev.type === 'result') {
-        error = ev.is_error ? ev.errors?.join('\n') || 'Claude 작업 오류' : null
+        error = ev.is_error ? limited ? 'Claude 사용 한도 초과' : ev.errors?.join('\n') || ev.result || 'Claude 작업 오류' : null
         release()
       }
     }

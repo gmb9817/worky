@@ -157,10 +157,11 @@ test('native monitoring is prepared only for opted-in sends', async () => {
   const monitor = new Activity(client, assert.fail)
   monitor.configure(true)
   await client.api('send')
+  await client.api('resumeQueue')
   await client.api('sync')
   await monitor.configure(false)
   await client.api('send')
-  assert.deepEqual(ops, ['monitored', 'standard', 'standard'])
+  assert.deepEqual(ops, ['monitored', 'monitored', 'standard', 'standard'])
 })
 test('native send baseline counts other active sessions but never double counts a queued turn', async () => {
   const counts = []

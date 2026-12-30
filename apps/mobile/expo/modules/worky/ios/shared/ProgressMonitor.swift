@@ -24,7 +24,8 @@ final class ProgressMonitor {
     // the reply, so keep the request and the refresh handoff on the main actor.
     func send(_ body: String, expected: Int) async throws -> Reply {
         guard let request = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
-              request["op"] as? String == "send" else { throw WorkyError.invalid }
+              let operation = request["op"] as? String,
+              operation == "send" || operation == "resumeQueue" else { throw WorkyError.invalid }
         let id = UUID()
         pending.insert(id)
         UserDefaults.standard.set(true, forKey: alertsKey)
@@ -37,7 +38,7 @@ final class ProgressMonitor {
             endLease(id)
         }
         let reply = try await Desktop.shared.request(body)
-        if pending.contains(id), enabled, reply.status == 200, reply.object?["busy"] as? Bool == true {
+        if pending.contains(id), enabled, reply.status == 200, (reply.object?["busy"] as? Bool == true || reply.object?["monitorPending"] as? Bool == true) {
             update(running: max(previous?.running ?? 0, expected), waiting: previous?.waiting ?? 0, enabled: true)
         }
         return reply

@@ -6,7 +6,10 @@ import { manipulateAsync, SaveFormat } from 'expo-image-manipulator'
 import { requireOptionalNativeModule } from 'expo'
 import { syncDraft, draftSettings, sendDraft, chooseModel } from './core/draft.mjs'
 import { agents, type Client, type Session, type Draft, type Tree, type Approval } from './protocol'
-import { Button, Field, Header, Panel, s, Txt, useColors, useTask, mono, fail } from './ui'
+import { Conversation } from './Conversation'
+import { DesktopAsk, TaskList, progress } from './DesktopChat'
+import { Accounts } from './Board'
+import { Button, Field, Header, Panel, s, Txt, useColors, useTask, mono, fail, confirm } from './ui'
 import type { Nav } from './App'
 
 const speech =
@@ -28,6 +31,8 @@ const labels: Record<string, string> = {
   acceptForSession: '세션 동안 허용',
 }
 type Props = {
+  accounts?: boolean
+  foreground?: boolean
   sent?: (session: Session) => void
   session: Session
   draft: Draft
@@ -108,12 +113,24 @@ function Request({
     </Panel>
   )
 }
-export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, refresh, sent }: Props) {
+export function Chat({
+  session: f,
+  draft: d,
+  tree,
+  client,
+  nav,
+  pty,
+  offline,
+  refresh,
+  sent,
+  accounts,
+  foreground = true,
+}: Props) {
+  offline = offline || !!f.offline
   const c = useColors(),
     { busy, run } = useTask(),
     [, redraw] = useReducer((x) => x + 1, 0)
   const [menu, setMenu] = useState(''),
-    [steps, toggle] = useState(false),
     [listening, listen] = useState(false)
   const log = useRef<ScrollView>(null),
     bottom = useRef(true)
@@ -142,9 +159,10 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
     }
   }, [])
   useEffect(() => {
-    for (const key of d.answers.keys()) {
-      if (!f.pending.some((p) => p.key === key)) d.answers.delete(key)
-    }
+    if (!f.desktop || (!f.offline && f.readable))
+      for (const key of d.answers.keys()) {
+        if (!f.pending.some((p) => p.key === key)) d.answers.delete(key)
+      }
     syncDraft(d, f)
     redraw()
   }, [f])
@@ -154,12 +172,35 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
   function change(op: string, params: object = {}) {
     run(async () => {
       try {
-        await client.api(op, { id: f.id, ...params })
+        const result = await client.api<Session>(op, { id: f.id, ...params })
+        if (op === 'resumeQueue') sent?.(result)
       } finally {
         await refresh()
       }
     })
   }
+  const woke = useRef(false)
+  useEffect(() => {
+    if (!f.asleep) {
+      woke.current = false
+      return
+    }
+    if (!foreground || offline || f.managed || woke.current || busy) return
+    const timer = setTimeout(() => {
+      woke.current = true
+      change('connect')
+    }, 350)
+    return () => clearTimeout(timer)
+  }, [foreground, offline, f.asleep, f.managed, busy])
+  const terminalOnly = f.desktop && f.ready && !f.readable
+  const canChoose = !f.desktop || !!f.can?.includes('set_model')
+  const canResume = !f.desktop || (f.resumable && !f.managed)
+  const waitingForReply =
+    f.desktop && f.pending.some((r) => r.native && !r.optional && !r.taskId && !r.key.startsWith('direct:'))
+  const stopBlocked = f.pending.some(
+    (r) => r.native && !r.key.startsWith('direct:') && !r.optional && (!r.taskId || !r.here),
+  )
+  const canSend = !f.desktop || (!!f.can?.includes('send') && !f.draftOnPc && !waitingForReply)
   function send() {
     if (d.sending) return
     const shortcut = shortcuts[d.text.trim()]
@@ -227,9 +268,34 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
       }
     })
   }
+  const current = useRef(f)
+  current.current = f
   function go(page: 'files' | 'changes' | 'git' | 'terminal') {
     setMenu('')
-    nav.go({ page, tree })
+    const valid = () =>
+      live.current &&
+      current.current.id === f.id &&
+      current.current.terminalId === f.terminalId &&
+      current.current.conversation === f.conversation &&
+      current.current.cwd === f.cwd
+    const open = () => {
+      if (valid()) nav.go({ page, tree, terminalId: page === 'terminal' ? f.terminalId : undefined })
+    }
+    const asks = f.pending.filter((r) => r.native && r.here && !r.key.startsWith('direct:'))
+    if (page !== 'terminal' || !asks.length) return open()
+    confirm('터미널에서 답변할까요?', '대기 중인 승인 요청을 PC 터미널로 넘깁니다.', () =>
+      run(async () => {
+        try {
+          for (const r of asks) {
+            if (!valid()) return
+            await client.api('handBack', { id: f.id, key: r.key })
+          }
+          open()
+        } finally {
+          if (valid()) await refresh()
+        }
+      }),
+    )
   }
   const shortcuts: Record<string, () => void> = {
     '/files': () => go('files'),
@@ -250,7 +316,9 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
       {height >= 180 && (
         <Header
           title={f.name}
-          sub={[agents[f.agent], tree?.project, tree?.branch].filter(Boolean).join(' · ')}
+          sub={[f.desktop ? 'PC' : '', agents[f.agent], tree?.project, tree?.branch]
+            .filter(Boolean)
+            .join(' · ')}
           back={nav.back}
         >
           {pty && <Button icon="terminal" only label="터미널" onPress={() => go('terminal')} />}
@@ -272,73 +340,103 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
             if (bottom.current) log.current?.scrollToEnd({ animated: false })
           }}
         >
-          {!f.messages.length && <Txt bold>{tree?.project}에서 새 작업을 시작하세요.</Txt>}
-          {f.messages.map((m, i) =>
-            m.mine ? (
-              <View
-                key={i}
-                style={{
-                  backgroundColor: c.raised,
-                  alignSelf: 'flex-end',
-                  maxWidth: '90%',
-                  padding: 13,
-                  borderRadius: 18,
-                  borderBottomRightRadius: 5,
-                }}
-              >
-                <Txt selectable>{m.text}</Txt>
-              </View>
+          {!f.messages.length && !f.timeline?.length && !f.desktop && (
+            <Txt bold>{tree?.project}에서 새 작업을 시작하세요.</Txt>
+          )}
+          {f.desktop && (
+            <View style={{ gap: 6 }}>
+              <Txt small>
+                {[f.model, f.effort, f.account && '계정 ' + f.account].filter(Boolean).join(' · ')}
+              </Txt>
+              {f.context && (
+                <>
+                  <Txt small>
+                    컨텍스트 {f.context.tokens.toLocaleString()} 토큰 ·{' '}
+                    {Math.max(0, 100 - Math.round(f.context.usedPercent))}% 남음
+                  </Txt>
+                  <View style={{ height: 4, backgroundColor: c.line, borderRadius: 2 }}>
+                    <View
+                      style={{
+                        height: 4,
+                        width: (Math.max(0, Math.min(100, f.context.usedPercent)) + '%') as `${number}%`,
+                        backgroundColor: c.accent,
+                        borderRadius: 2,
+                      }}
+                    />
+                  </View>
+                </>
+              )}
+            </View>
+          )}
+          <Conversation session={f} />
+          <TaskList session={f} client={client} />
+          {f.busy && !f.pending.length && <Txt color={c.accent}>{progress[f.doing || ''] || '작업 중…'}</Txt>}
+          {f.limited && (
+            <Panel>
+              <Txt color={c.gold}>사용 한도에 도달했어요. 한도를 확인한 뒤 계속하세요.</Txt>
+              {!f.desktop && !!f.queue.length && (
+                <Button
+                  label="보류된 예약 재개"
+                  disabled={!f.ready || busy || offline}
+                  onPress={() => {
+                    const head = f.queue[0]
+                    const resume = () => change('resumeQueue', { key: head.id })
+                    if (head.retry)
+                      confirm(
+                        '첫 예약을 다시 실행할까요?',
+                        '일부 작업이 이미 실행됐을 수 있어요. 결과를 먼저 확인하세요.\n\n' +
+                          head.text.slice(0, 180),
+                        resume,
+                      )
+                    else resume()
+                  }}
+                />
+              )}
+              {f.desktop && accounts && !f.managed && (
+                <Button label="계정 및 사용량" onPress={() => setMenu('계정 및 사용량')} />
+              )}
+            </Panel>
+          )}
+          {(terminalOnly || f.draftOnPc || f.updateRequired) && (
+            <Panel>
+              <Txt>
+                {f.updateRequired
+                  ? 'PC 앱을 업데이트한 뒤 전송하거나 터미널을 이용하세요.'
+                  : f.draftOnPc
+                    ? 'PC에 전송하지 않은 입력이 있어요.'
+                    : 'PC에서 대화를 준비 중이거나 터미널 전용 세션이에요.'}
+              </Txt>
+              <Button label="PC 터미널 열기" onPress={() => go('terminal')} />
+            </Panel>
+          )}
+          {f.pending.map((r) =>
+            r.native ? (
+              <DesktopAsk
+                key={r.key}
+                request={r}
+                draft={d}
+                busy={busy || offline}
+                terminal={() => go('terminal')}
+                answer={(value) => change('answer', { key: r.key, value })}
+              />
             ) : (
-              <View key={i} style={{ gap: 6 }}>
-                <Txt small color={c.accent} bold>
-                  {agents[f.agent]}
-                </Txt>
-                <Txt selectable>{m.text}</Txt>
-              </View>
+              <Request
+                key={r.key}
+                draft={d}
+                request={r}
+                busy={busy || offline}
+                answer={(value) => change('answer', { key: r.key, value })}
+              />
             ),
           )}
-          {!!f.steps.length && (
-            <Button
-              icon={steps ? 'chevron-up' : 'chevron-down'}
-              label={'작업 기록 ' + f.steps.length + '개'}
-              onPress={() => {
-                bottom.current = false
-                toggle(!steps)
-              }}
-            />
-          )}
-          {steps &&
-            f.steps.map((x, i) => (
-              <Panel key={i}>
-                <Txt small>
-                  {new Date(x.at).toLocaleTimeString()} · {x.status}
-                </Txt>
-                <Txt selectable>{x.title}</Txt>
-                {!!x.output && (
-                  <Txt small selectable style={{ fontFamily: mono }}>
-                    {x.output}
-                  </Txt>
-                )}
-              </Panel>
-            ))}
-          {f.busy && !f.pending.length && <Txt color={c.accent}>작업 중…</Txt>}
-          {f.pending.map((r) => (
-            <Request
-              key={r.key}
-              draft={d}
-              request={r}
-              busy={busy || offline}
-              answer={(value) => change('answer', { key: r.key, value })}
-            />
-          ))}
           {f.queue.map((q) => (
             <View key={q.id} style={s.row}>
               <Txt small style={s.flex} lines={3}>
-                예약 · {q.text}
+                {q.retry ? '재시도 대기' : '예약'} · {q.text}
               </Txt>
               <Button
-                disabled={busy || offline}
-                label="예약 취소"
+                disabled={busy || offline || q.fixed}
+                label={q.fixed ? '접수됨' : '예약 취소'}
                 onPress={() => change('cancel', { key: q.id })}
               />
             </View>
@@ -376,8 +474,18 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
                 ))}
               </View>
             )}
-            {!f.ready && <Txt small>종료된 대화예요. 다시 연결한 뒤 초안을 보낼 수 있어요.</Txt>}
-            {f.busy && (
+            {!f.ready && (
+              <Txt small>
+                {f.asleep
+                  ? '절전 중인 대화를 깨우고 있어요.'
+                  : f.managed
+                    ? '병렬 작업에서 재시도할 수 있어요.'
+                    : canResume
+                      ? '종료된 대화예요. 다시 연결한 뒤 초안을 보낼 수 있어요.'
+                      : '저장된 대화가 없어요. 터미널에서 다시 실행할 수 있어요.'}
+              </Txt>
+            )}
+            {f.busy && (!f.desktop || !!f.runId) && (
               <View style={s.row}>
                 <Button
                   label={steering ? '즉시 지시' : '작업 후 전송'}
@@ -394,7 +502,11 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
                   label="중지"
                   icon="square"
                   danger
-                  disabled={busy || offline}
+                  disabled={
+                    busy ||
+                    offline ||
+                    (!!f.desktop && (stopBlocked || !f.runId || !f.can?.includes('interrupt')))
+                  }
                   onPress={() => change('stop', { runId: f.runId })}
                 />
               </View>
@@ -437,7 +549,14 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
               <Button
                 style={s.flex}
                 label={model?.label || model?.id || '모델'}
-                disabled={busy || steering || !f.ready}
+                disabled={
+                  busy ||
+                  (offline && !!f.desktop) ||
+                  steering ||
+                  !f.ready ||
+                  !canChoose ||
+                  (!!f.desktop && f.busy)
+                }
                 onPress={() => setMenu('모델')}
               />
               <Button
@@ -447,7 +566,7 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
                     : '기본'
                 }
                 active
-                disabled={busy || steering || !model?.efforts.length}
+                disabled={busy || steering || !model?.efforts.length || !canChoose || (!!f.desktop && f.busy)}
                 onPress={() => setMenu('생각 수준')}
               />
               <Button
@@ -472,22 +591,32 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
               placeholder={
                 offline
                   ? '연결 끊김 · 초안 작성 가능'
-                  : f.busy && !steering
-                    ? '다음에 할 작업'
-                    : '메시지 입력 또는 /'
+                  : waitingForReply
+                    ? '먼저 PC 요청에 답변하세요'
+                    : f.busy && (!f.desktop || !!f.runId) && !steering
+                      ? '다음에 할 작업'
+                      : '메시지 입력 또는 /'
               }
             />
             <Button
               icon={f.ready ? 'arrow-up' : 'refresh-cw'}
               only={f.ready}
               primary
-              label={f.ready ? '전송' : '다시 연결'}
+              label={
+                f.ready ? '전송' : f.asleep ? '깨우기' : f.desktop && canResume ? '이어가기' : '다시 연결'
+              }
               disabled={
                 busy ||
                 offline ||
                 listening ||
                 d.sending ||
-                (f.ready && (!model || !d.text.trim() || !!d.choosing))
+                (!f.ready && !canResume) ||
+                (f.ready &&
+                  (!model ||
+                    !d.text.trim() ||
+                    !!d.choosing ||
+                    !canSend ||
+                    (!!f.limited && !f.desktop && !!f.queue.length)))
               }
               onPress={send}
             />
@@ -510,15 +639,50 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
               <Button only icon="x" label="닫기" onPress={() => setMenu('')} />
             </Header>
             <ScrollView contentContainerStyle={s.pad}>
-              {menu === '모델' ? (
+              {menu === '계정 및 사용량' ? (
+                <Accounts
+                  client={client}
+                  agent={f.agent}
+                  selected={f.account}
+                  choose={
+                    !offline && f.canMoveAccount && f.agent === 'claude' && !f.managed
+                      ? (account) =>
+                          confirm(
+                            'PC 세션의 계정을 변경할까요?',
+                            '현재 대화를 새 계정으로 이어갑니다.',
+                            () => {
+                              setMenu('')
+                              change('moveAccount', {
+                                account,
+                                confirmed: true,
+                                fromConversation: f.moveConversation,
+                                fromAccount: f.account,
+                              })
+                            },
+                          )
+                      : undefined
+                  }
+                />
+              ) : menu === '모델' ? (
                 f.models.map((m) => (
                   <Button
                     key={m.id}
                     label={m.label || m.id}
                     active={d.model === m.id}
-                    disabled={busy || steering || !f.ready}
+                    disabled={
+                      busy ||
+                      (offline && !!f.desktop) ||
+                      steering ||
+                      !f.ready ||
+                      !canChoose ||
+                      (!!f.desktop && f.busy)
+                    }
                     onPress={() => {
                       setMenu('')
+                      if (f.desktop) {
+                        change('choose', { model: m.id })
+                        return
+                      }
                       run(async () => {
                         try {
                           await chooseModel(
@@ -543,8 +707,15 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
                     key={x}
                     label={labels[x] || x}
                     active={d.effort === x}
-                    disabled={steering}
+                    disabled={
+                      busy || (offline && !!f.desktop) || steering || !canChoose || (!!f.desktop && f.busy)
+                    }
                     onPress={() => {
+                      if (f.desktop) {
+                        setMenu('')
+                        change('choose', { model: f.model, effort: x })
+                        return
+                      }
                       d.effort = x
                       setMenu('')
                     }}
@@ -552,7 +723,15 @@ export function Chat({ session: f, draft: d, tree, client, nav, pty, offline, re
                 ))
               ) : (
                 <>
-                  <Button icon="image" label="사진 첨부" onPress={photo} />
+                  {f.desktop && accounts && !f.managed && (
+                    <Button icon="user" label="계정 및 사용량" onPress={() => setMenu('계정 및 사용량')} />
+                  )}
+                  <Button
+                    icon="image"
+                    label="사진 첨부"
+                    disabled={!!f.desktop && !model?.image}
+                    onPress={photo}
+                  />
                   <Button icon="folder" label="파일 · 코드 인용" onPress={() => go('files')} />
                   <Button icon="file-text" label="전체 변경 검토" onPress={() => go('changes')} />
                   {pty && (

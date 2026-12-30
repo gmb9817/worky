@@ -1,6 +1,6 @@
 # Worky for Android and iPhone
 
-The Expo SDK 54 app uses React Native 0.81 and TypeScript. Both platforms render native views. The terminal uses the xterm headless parser and renders text with React Native. It does not render terminal colors, mouse interactions or a movable cursor.
+The Expo SDK 54 app uses React Native 0.81 and TypeScript. Both platforms render native views. The terminal uses the xterm headless parser and renders text with React Native. It supports ANSI foreground and background colors, bold, italic and underline. Mouse input and a movable cursor are unsupported.
 
 ## Run from the repository checkout
 

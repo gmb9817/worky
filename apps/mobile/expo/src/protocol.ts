@@ -4,8 +4,26 @@ import { toByteArray } from 'base64-js'
 
 export const agents = { codex: 'Codex', claude: 'Claude', gemini: 'Gemini', agy: 'Antigravity' }
 export type Agent = keyof typeof agents
-export type Tree = { project: string; cwd: string; title?: string; branch: string }
+export type Tree = {
+  project: string
+  cwd: string
+  title?: string
+  branch: string
+  foreign?: boolean
+  projectId?: string
+}
 export type Summary = {
+  desktop?: boolean
+  monitorPending?: boolean
+  offline?: boolean
+  model?: string
+  effort?: string
+  limited?: boolean
+  asleep?: boolean
+  managed?: boolean
+  resumable?: boolean
+  readable?: boolean
+  account?: string
   id: string
   agent: Agent
   name: string
@@ -19,25 +37,60 @@ export type Summary = {
 }
 export type Model = { id: string; label: string; efforts: string[]; image?: boolean; default?: string }
 export type Approval = {
+  native?: boolean
+  here?: boolean
+  taskId?: string
+  incomplete?: boolean
+  optional?: boolean
+  options?: { id: string; decision: string; rule?: string; scope?: string; mode?: string; reply?: boolean }[]
   key: string
   label: string
   detail: string
   choices: string[]
-  questions?: { question: string; id: string; options?: { label: string }[] }[]
+  questions?: {
+    question: string
+    id: string
+    many?: boolean
+    other?: boolean
+    options?: { id?: string; label: string; text?: string }[]
+  }[]
 }
+export type Line =
+  | { text: string; mine?: boolean; at?: number; id?: string; truncated?: boolean }
+  | { at: number; title: string; output?: string; status: string; id?: string; truncated?: boolean }
 export type Session = Summary & {
+  can?: string[]
+  terminalId?: string
+  conversation?: string
+  moveConversation?: string
+  draftOnPc?: boolean
+  canMoveAccount?: boolean
+  updateRequired?: boolean
+  doing?: string
+  context?: { tokens: number; usedPercent: number }
+  timeline?: Line[]
+  tasks?: {
+    id: string
+    type: string
+    title: string
+    name: string
+    state: string
+    tokens?: number
+    tools?: number
+  }[]
   model: string
   effort: string
   models: Model[]
   runId?: string
   steer: boolean
   accepted?: string[]
-  messages: { text: string; mine?: boolean }[]
+  messages: { text: string; mine?: boolean; at?: number; id?: string }[]
   steps: { title: string; at: number; status: string; output?: string }[]
   pending: Approval[]
-  queue: { id: string; text: string; effort: string }[]
+  queue: { id: string; text: string; effort?: string; fixed?: boolean; retry?: boolean }[]
 }
 export type Snapshot = {
+  features?: { agents: Agent[]; teams: boolean; runs: boolean; accounts: boolean }
   host: string
   instance?: string
   revision: number
@@ -113,7 +166,7 @@ export class Client {
     // Serialize these requests, while allowing sends and PTY traffic to proceed.
     const issue = () => {
       if (this.closed) throw Error('연결이 종료됐어요.')
-      if (op === 'send' && this.monitorSends && bridge.requestMonitored)
+      if ((op === 'send' || op === 'resumeQueue') && this.monitorSends && bridge.requestMonitored)
         return bridge.requestMonitored(body, this.monitorSends('id' in args ? String(args.id) : ''))
       return bridge.request(body)
     }
@@ -159,7 +212,7 @@ export class Sync {
     this.serial++
     this.busy = false
   }
-  async read(client: Client, id: string, force = false, refresh = false, watch?: string) {
+  async read(client: Client, id: string, force = false, refresh = false, watch?: string, answering = false) {
     if (this.busy && !force) return
     const n = ++this.serial
     this.busy = true
@@ -174,6 +227,7 @@ export class Sync {
           revision: cached?.revision ?? -1,
           refresh,
           watch,
+          ...(answering ? { answering: true } : {}),
         },
         (value) => {
           route = value

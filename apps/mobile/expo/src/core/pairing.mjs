@@ -1,5 +1,9 @@
 export function decodeLink(input, decode = (value) => atob(value)) {
   const link = typeof input === 'string' ? input.trim() : ''
+  if (link.startsWith('worky://device/'))
+    throw Error(
+      'PC끼리 연결하는 링크예요. PC의 기기 연결에서 모바일 연결을 선택하고 휴대폰용 QR 코드를 스캔하세요.',
+    )
   if (link.length <= 2048 && /^worky:\/\/pair#[\w-]+$/.test(link)) {
     try {
       const { l, p, r, c } = JSON.parse(decode(link.split('#')[1].replaceAll('-', '+').replaceAll('_', '/')))

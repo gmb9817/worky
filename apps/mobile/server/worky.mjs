@@ -105,7 +105,8 @@ export class Terminals {
           await takeSize(true)
           if (view.closed || view.removed || !view.exited) throw Error('터미널 상태가 변경됐어요.')
           const before = view.info
-          const { session } = await ask('session.restart', { sessionId: view.session })
+          if (before.managed) throw Error('병렬 작업 화면에서 재시도하세요.')
+          const { session } = await ask('session.restart', { sessionId: view.session, ...((before.asleep || before.conversation) ? { resume: true } : {}) })
           if (view.info === before && !view.removed) {
             view.info = session
             view.exited = session.status === 'exited'
@@ -151,10 +152,10 @@ export class Terminals {
       v.ws.send(encodeFrame({ type: 'input', channel: v.channel, payload }))
     }
     v.size = 0
-    const { state, model, exitCode, title, name } = v.info || {}
+    const { state, model, exitCode, title, name, asleep, managed, limited, conversation } = v.info || {}
     return {
       events: v.events.splice(0), exited: v.exited, removed: v.removed,
-      info: { state, model, exitCode, title, name },
+      info: { state, model, exitCode, title, name, asleep: !!asleep, managed: !!managed, limited: !!limited, conversation: !!conversation },
     }
   }
 }

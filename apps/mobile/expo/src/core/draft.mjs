@@ -13,6 +13,11 @@ export function syncDraft(draft, session) {
   const pending = unconfirmed.get(draft)
   if (pending && session.accepted?.includes(pending.id)) acknowledge(draft, pending)
   if (!session.busy || !session.steer) draft.mode = 'queue'
+  if (session.desktop) {
+    draft.model = session.model
+    draft.effort = session.effort
+    return
+  }
   if (draft.choosing || !session.ready || !session.models.length) return
   let model = session.models.find((m) => m.id === draft.model)
   if (!model) {
@@ -64,10 +69,11 @@ export async function sendDraft(draft, session, send, newId = requestId) {
   unconfirmed.set(draft, attempt)
   const result = await send({
     requestId: attempt.id,
+    ...(session.desktop ? { conversation: session.conversation } : {}),
     text: (ref ? ref.text + '\n\n' : '') + text.trim(),
     model,
     effort,
-    mode: session.busy ? mode : 'start',
+    mode: session.busy && (!session.desktop || session.runId) ? mode : 'start',
     ...(session.busy && session.runId ? { runId: session.runId } : {}),
     photo,
   })
