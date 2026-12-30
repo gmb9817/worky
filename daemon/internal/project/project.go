@@ -76,6 +76,10 @@ type project struct {
 	titles    map[string]title // by the path of the worktree
 	worktrees []protocol.Worktree
 	roots     []root
+	placed    []root // the roots when the repository could last be read
+	// The worktrees git lists whose directory was not there at the last
+	// reading.
+	missing []string
 
 	// refreshMu is held while the worktrees are read again.
 	refreshMu sync.Mutex
@@ -95,6 +99,8 @@ type title struct {
 	// said it was working on, and counts while Given is empty.
 	Given string `json:"given,omitempty"`
 	Noted string `json:"noted,omitempty"`
+	// Used says that somebody has worked in it here, whoever made it.
+	Used bool `json:"used,omitempty"`
 }
 
 func (t title) String() string {
@@ -249,6 +255,16 @@ func (m *Manager) emitUpdated(p *project) {
 	}
 }
 
+// foreign tells a worktree that was made without Worky and that nobody has
+// worked in here. A repository can have dozens, made by other tools. The caller
+// holds m.mu.
+func (p *project) foreign(wt protocol.Worktree) bool {
+	return !wt.Main && p.titles[wt.Path] == (title{}) && filepath.Dir(wt.Path) != p.ownDir()
+}
+
+// ownDir is where Worky puts the worktrees it makes.
+func (p *project) ownDir() string { return p.path + ".worktrees" }
+
 // infoLocked returns a snapshot of p. The caller holds m.mu.
 func (m *Manager) infoLocked(p *project) protocol.Project {
 	worktrees := slices.Clone(p.worktrees)
@@ -257,6 +273,7 @@ func (m *Manager) infoLocked(p *project) protocol.Project {
 	}
 	for i := range worktrees {
 		worktrees[i].Title = p.titles[worktrees[i].Path].String()
+		worktrees[i].Foreign = p.foreign(worktrees[i])
 	}
 	return protocol.Project{ID: p.id, Name: p.name, Path: p.path, Worktrees: worktrees}
 }
@@ -284,14 +301,16 @@ func (m *Manager) find(id string) (*project, *protocol.Error) {
 }
 
 // save writes the list of projects to disk. The caller holds m.mu.
-func (m *Manager) saveLocked() {
+func (m *Manager) saveLocked() *protocol.Error {
 	var out storedFile
 	for _, p := range m.projects {
 		out.Projects = append(out.Projects, stored{ID: p.id, Name: p.name, Path: p.path, Titles: p.titles})
 	}
 	if err := statefile.Write(m.file, out); err != nil {
 		slog.Error("saving projects", "err", err)
+		return protocol.Errorf(protocol.ErrIO, "could not persist the project list: %v", err)
 	}
+	return nil
 }
 
 // soon returns what fn does, or false when that takes longer than a drive
@@ -374,7 +393,16 @@ func (m *Manager) Add(path string) (protocol.Project, *protocol.Error) {
 	m.emitMu.Lock()
 	m.mu.Lock()
 	m.projects = append(m.projects, p)
-	m.saveLocked()
+	if failure := m.saveLocked(); failure != nil {
+		m.projects = m.projects[:len(m.projects)-1]
+		m.mu.Unlock()
+		m.emitMu.Unlock()
+		p.refreshMu.Lock()
+		p.removed = true
+		m.syncWatches(p, nil)
+		p.refreshMu.Unlock()
+		return protocol.Project{}, failure
+	}
 	info := m.infoLocked(p)
 	m.mu.Unlock()
 	m.deliver(protocol.EventProjectAdded, protocol.ProjectResult{Project: info})
@@ -396,8 +424,13 @@ func (m *Manager) Rename(id, name string) *protocol.Error {
 	m.mu.Lock()
 	changed := p.name != name
 	if changed {
+		previous := p.name
 		p.name = name
-		m.saveLocked()
+		if failure := m.saveLocked(); failure != nil {
+			p.name = previous
+			m.mu.Unlock()
+			return failure
+		}
 	}
 	m.mu.Unlock()
 	if changed {
@@ -417,25 +450,47 @@ func (m *Manager) RenameWorktree(projectID, path, name string) *protocol.Error {
 	if perr != nil {
 		return perr
 	}
-	m.setTitle(p, wt.Path, func(t *title) { t.Given = strings.TrimSpace(name) })
+	m.setTitle(p, wt.Path, func(t *title) { t.Given, t.Used = strings.TrimSpace(name), true })
 	return nil
+}
+
+// KeepWorktree has a worktree count as one that is worked in here.
+func (m *Manager) KeepWorktree(projectID, path string) *protocol.Error {
+	wt, perr := m.FindWorktree(projectID, path)
+	if perr != nil {
+		return perr
+	}
+	m.NoteUse(wt.Path)
+	return nil
+}
+
+// NoteUse remembers that somebody works in the worktree at path, spelled as the
+// worktree's entry has it.
+func (m *Manager) NoteUse(path string) {
+	if in := m.projectWith(path, (*project).foreign); in != nil {
+		m.setTitle(in, path, func(t *title) { t.Used = true })
+	}
 }
 
 // NoteTitle remembers what a program in the worktree at path, spelled as the
 // worktree's entry has it, says it is working on.
 func (m *Manager) NoteTitle(path, what string) {
-	m.mu.Lock()
-	var in *project
-	for _, p := range m.projects {
-		if slices.ContainsFunc(p.worktrees, func(wt protocol.Worktree) bool { return wt.Path == path }) {
-			in = p
-			break
-		}
-	}
-	m.mu.Unlock()
-	if in != nil {
+	if in := m.projectWith(path, nil); in != nil {
 		m.setTitle(in, path, func(t *title) { t.Noted = what })
 	}
+}
+
+// projectWith returns the project whose worktree is at path, if that is one that
+// counts.
+func (m *Manager) projectWith(path string, counts func(*project, protocol.Worktree) bool) *project {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.projects {
+		if slices.ContainsFunc(p.worktrees, func(wt protocol.Worktree) bool { return wt.Path == path && (counts == nil || counts(p, wt)) }) {
+			return p
+		}
+	}
+	return nil
 }
 
 func (m *Manager) setTitle(p *project, path string, change func(*title)) {
@@ -454,7 +509,7 @@ func (m *Manager) setTitle(p *project, path string, change func(*title)) {
 		m.saveLocked()
 	}
 	m.mu.Unlock()
-	if next.String() != old.String() {
+	if next.String() != old.String() || next.Used != old.Used {
 		m.emitUpdated(p)
 	}
 }
@@ -476,7 +531,11 @@ func (m *Manager) Remove(id string) *protocol.Error {
 		if other.id == id {
 			p = other
 			m.projects = slices.Delete(m.projects, i, i+1)
-			m.saveLocked()
+			if failure := m.saveLocked(); failure != nil {
+				m.projects = slices.Insert(m.projects, i, p)
+				m.mu.Unlock()
+				return failure
+			}
 			break
 		}
 	}
@@ -543,6 +602,12 @@ func (m *Manager) refresh(p *project) {
 			roots = append(roots, root{path: wt.Path, info: info})
 		}
 	}
+	var missing []string
+	for _, path := range l.known {
+		if !slices.ContainsFunc(l.worktrees, func(wt protocol.Worktree) bool { return wt.Path == path }) {
+			missing = append(missing, path)
+		}
+	}
 
 	m.mu.Lock()
 	changed := !slices.EqualFunc(p.worktrees, l.worktrees, func(a, b protocol.Worktree) bool {
@@ -550,6 +615,9 @@ func (m *Manager) refresh(p *project) {
 			(a.Branch == nil) == (b.Branch == nil) && (a.Branch == nil || *a.Branch == *b.Branch)
 	})
 	p.worktrees, p.roots = l.worktrees, roots
+	if p.readable {
+		p.placed, p.missing = roots, missing
+	}
 	if p.readable && dropTitles(p.titles, l.known) {
 		m.saveLocked()
 	}
@@ -591,8 +659,9 @@ func (m *Manager) checkLoop(every time.Duration) {
 		m.mu.Lock()
 		projects := slices.Clone(m.projects)
 		roots := make([][]root, len(projects))
+		missing := make([][]string, len(projects))
 		for i, p := range projects {
-			roots[i] = p.roots
+			roots[i], missing[i] = p.roots, p.missing
 		}
 		m.mu.Unlock()
 
@@ -602,21 +671,27 @@ func (m *Manager) checkLoop(every time.Duration) {
 			if p.checking.CompareAndSwap(false, true) {
 				go func() {
 					defer p.checking.Store(false)
-					guard.Do("reading worktrees", func() { m.check(p, roots[i], tick%retryEvery == 0) })
+					guard.Do("reading worktrees", func() { m.check(p, roots[i], missing[i], tick%retryEvery == 0) })
 				}()
 			}
 		}
 	}
 }
 
-// check reads a repository again if one of roots, its worktrees, is gone, or
-// if it could not be read and retry is set.
-func (m *Manager) check(p *project, roots []root, retry bool) {
+// check reads a repository again if one of roots, its worktrees, is gone, if
+// one of missing is back, as with a drive that was put in again, or if it
+// could not be read and retry is set.
+func (m *Manager) check(p *project, roots []root, missing []string, retry bool) {
 	p.refreshMu.Lock()
 	stale := !p.readable && retry
 	p.refreshMu.Unlock()
 	for _, r := range roots {
 		if info, err := os.Stat(r.path); err != nil || !os.SameFile(info, r.info) {
+			stale = true
+		}
+	}
+	for _, path := range missing {
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
 			stale = true
 		}
 	}
@@ -712,23 +787,69 @@ func (m *Manager) WorktreeOf(path string) string {
 		roots = append(roots, p.roots...)
 	}
 	m.mu.Unlock()
-	if len(roots) == 0 {
-		return ""
+	if i := innermost(roots, path); i >= 0 {
+		return roots[i].path
 	}
+	return ""
+}
 
+// ProjectOf returns the ID of the project with the worktree that path is in, or
+// "" when it is in none. While a repository cannot be read, its worktrees are
+// taken to be where they were.
+func (m *Manager) ProjectOf(path string) string {
+	m.mu.Lock()
+	var roots []root
+	var ids []string
+	unread := make(map[string]string)
+	for _, p := range m.projects {
+		if p.placed == nil {
+			unread[p.path] = p.id
+		}
+		for _, r := range p.placed {
+			roots, ids = append(roots, r), append(ids, p.id)
+		}
+	}
+	m.mu.Unlock()
+	if i := innermost(roots, path); i >= 0 {
+		return ids[i]
+	}
+	// These are told by their names alone: one may be on a drive that does not
+	// answer.
+	for dir := filepath.Clean(path); len(unread) > 0; dir = filepath.Dir(dir) {
+		if id, ok := unread[dir]; ok {
+			return id
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return ""
+}
+
+// Has reports whether there is a project with an ID.
+func (m *Manager) Has(id string) bool {
+	_, perr := m.find(id)
+	return perr == nil
+}
+
+// innermost returns which of the roots path is in, or -1.
+func innermost(roots []root, path string) int {
+	if len(roots) == 0 {
+		return -1
+	}
 	// Compared as files rather than as text: case, links and short names
 	// give one directory many spellings.
 	for dir := filepath.Clean(path); ; {
 		if info, err := os.Stat(dir); err == nil {
-			for _, r := range roots {
+			for i, r := range roots {
 				if os.SameFile(info, r.info) {
-					return r.path
+					return i
 				}
 			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return ""
+			return -1
 		}
 		dir = parent
 	}
@@ -780,12 +901,12 @@ func (m *Manager) CreateWorktree(params protocol.WorktreeCreateParams) (protocol
 		// Two branches can come out as the same directory name, a/b and a-b
 		// for one. The later one gets a number.
 		name := dirName(branch)
-		target = filepath.Join(p.path+".worktrees", name)
+		target = filepath.Join(p.ownDir(), name)
 		for n := 2; !free(target); n++ {
 			if n > 100 {
 				return fail(protocol.Errorf(protocol.ErrAlreadyExists, "%q is taken", target))
 			}
-			target = filepath.Join(p.path+".worktrees", name+"-"+strconv.Itoa(n))
+			target = filepath.Join(p.ownDir(), name+"-"+strconv.Itoa(n))
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o777); err != nil {
@@ -793,10 +914,12 @@ func (m *Manager) CreateWorktree(params protocol.WorktreeCreateParams) (protocol
 	}
 	// A worktree whose directory was deleted by hand is still on git's
 	// books, and git will not put the branch or the directory to use again
-	// until it is struck off.
-	if registeredButGone(p.path, target, branch) {
-		if _, err := git(queryLimit, p.path, "worktree", "prune"); err != nil {
-			slog.Warn("pruning worktrees", "project", p.path, "err", err)
+	// until it is struck off. Only the one in the way goes: another that is
+	// missing may be on a drive that is not there at the moment. Without
+	// --force, so that one which is back by now keeps its changes.
+	for _, gone := range registeredButGone(p.path, target, branch) {
+		if _, err := git(queryLimit, p.path, "worktree", "remove", "--", gone); err != nil {
+			slog.Warn("striking a worktree off", "project", p.path, "worktree", gone, "err", err)
 		}
 	}
 
@@ -824,7 +947,7 @@ func (m *Manager) CreateWorktree(params protocol.WorktreeCreateParams) (protocol
 	m.refresh(p)
 	if wt, ok := m.worktreeAt(p, target); ok {
 		// Left over from one whose directory was deleted by hand.
-		m.setTitle(p, wt.Path, func(t *title) { *t = title{} })
+		m.setTitle(p, wt.Path, func(t *title) { *t = title{Used: params.Path != ""} })
 		return wt, nil
 	}
 	return protocol.Worktree{Path: target, Branch: &branch}, nil
@@ -857,12 +980,12 @@ func free(path string) bool {
 	return err == nil && len(entries) == 0
 }
 
-// registeredButGone reports whether git still lists a worktree at target, or
-// one with branch checked out, whose directory no longer exists.
-func registeredButGone(repo, target, branch string) bool {
+// registeredButGone returns the worktrees git still lists at target, or with
+// branch checked out, whose directory no longer exists.
+func registeredButGone(repo, target, branch string) (gone []string) {
 	out, err := git(queryLimit, repo, "worktree", "list", "--porcelain")
 	if err != nil {
-		return false
+		return nil
 	}
 	all := parseWorktrees(out, func(string) bool { return true })
 	for _, wt := range all.worktrees {
@@ -871,10 +994,10 @@ func registeredButGone(repo, target, branch string) bool {
 		}
 		same := wt.Path == target || (runtime.GOOS == "windows" && strings.EqualFold(wt.Path, target))
 		if same || (wt.Branch != nil && *wt.Branch == branch) {
-			return true
+			gone = append(gone, wt.Path)
 		}
 	}
-	return false
+	return gone
 }
 
 // remoteBranch returns the one remote branch called branch, such as

@@ -1,7 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { dialog, projects } from "../lib/store.ts";
-import { errorText } from "../lib/util.ts";
+import { projects } from "../lib/store.ts";
+import { messageFor } from "../lib/validation.ts";
+import { Frame } from "./Form.tsx";
 import "../styles/mobile.css";
 
 type Status = {
@@ -28,9 +29,6 @@ export function MobileDialog() {
   const [copied, copy] = useState(false);
   const [remove, confirm] = useState("");
   const active = useRef(false);
-  const close = () => {
-    dialog.value = null;
-  };
   const enabled = !!state?.enabled;
   const roots = selected ?? (state?.roots.length ? state.roots : local.map((p) => p.path));
   const seconds = Math.max(0, Math.ceil(((state?.offer?.expires ?? 0) - Date.now()) / 1000));
@@ -54,7 +52,7 @@ export function MobileDialog() {
       }
       if (write) confirm("");
     } catch (e) {
-      fail(errorText(e));
+      fail(messageFor(e));
     } finally {
       if (write) {
         wait(false);
@@ -63,16 +61,9 @@ export function MobileDialog() {
     }
   };
   useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
-    window.addEventListener("keydown", key);
     void run("status");
     const timer = window.setInterval(() => void run("status"), 1500);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("keydown", key);
-    };
+    return () => clearInterval(timer);
   }, []);
   const copyLink = async () => {
     try {
@@ -84,20 +75,14 @@ export function MobileDialog() {
   };
   const toggle = () => void (enabled ? run("disable") : run("enable", { roots }));
   return (
-    <div class="scrim" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div class="dialog phone-dialog scroll" role="dialog" aria-modal="true" aria-label="모바일 연결">
-        <div class="phone-row">
-          <h2 class="dialog-title">모바일 연결</h2>
-          <button class="icon-button" aria-label="닫기" onClick={close}>
-            ✕
-          </button>
-        </div>
+    <Frame title="모바일 연결" width={460} closes busy={busy}>
+      <div class="phone-dialog">
         {state && (
           <>
             <div class="phone-row">
               <div>
                 <strong>{state.host}</strong>
-                <div class="dialog-detail">
+                <div class="phone-note">
                   {enabled
                     ? [
                         state.lan.length ? "로컬 연결 켜짐" : "로컬 주소 없음",
@@ -109,6 +94,7 @@ export function MobileDialog() {
                 </div>
               </div>
               <button
+                type="button"
                 class="phone-switch"
                 role="switch"
                 aria-label="모바일 연결"
@@ -122,7 +108,7 @@ export function MobileDialog() {
             {!enabled && (
               <section>
                 <strong>휴대폰에서 열 프로젝트</strong>
-                {!local.length && !roots.length && <p class="dialog-detail">로컬 프로젝트를 먼저 추가하세요.</p>}
+                {!local.length && !roots.length && <p class="phone-note">로컬 프로젝트를 먼저 추가하세요.</p>}
                 {Array.from(new Set([...local.map((p) => p.path), ...roots])).map((path) => (
                   <label key={path} class="phone-check" title={path}>
                     <input
@@ -135,7 +121,7 @@ export function MobileDialog() {
                     {local.find((p) => p.path === path)?.name ?? path}
                   </label>
                 ))}
-                <p class="dialog-detail">
+                <p class="phone-note">
                   연결된 기기는 이 PC의 사용자 권한으로 명령을 실행할 수 있어요. 프로젝트 선택은 접근 권한을
                   제한하지 않아요.
                 </p>
@@ -147,36 +133,36 @@ export function MobileDialog() {
                   <>
                     <img width="220" height="220" src={state.offer.qr} alt="Worky 기기 등록 QR 코드" />
                     <strong>휴대폰에서 Worky로 QR 코드를 스캔하세요</strong>
-                    <span class="dialog-detail">
+                    <span class="phone-note">
                       한 번만 사용 가능 · {Math.floor(seconds / 60)}분 {seconds % 60}초 남음
                     </span>
                     <div class="phone-row">
-                      <button class="button" onClick={copyLink}>
+                      <button type="button" class="btn s" onClick={copyLink}>
                         {copied ? "복사했어요" : "연결 링크 복사"}
                       </button>
-                      <button class="button quiet" disabled={busy} onClick={() => run("cancel")}>
+                      <button type="button" class="btn s quiet" disabled={busy} onClick={() => run("cancel")}>
                         링크 폐기
                       </button>
                     </div>
                   </>
                 ) : (
                   <>
-                    <button class="button primary" disabled={busy} onClick={() => run("issue")}>
+                    <button type="button" class="btn s main" disabled={busy} onClick={() => run("issue")}>
                       기기 추가 · QR 코드 표시
                     </button>
-                    <span class="dialog-detail">본인 기기에서만 스캔하세요. QR과 링크는 5분 후 만료돼요.</span>
+                    <span class="phone-note">본인 기기에서만 스캔하세요. QR과 링크는 5분 후 만료돼요.</span>
                   </>
                 )}
               </div>
             )}
             <section>
               <strong>등록된 기기 · {state.devices.length}</strong>
-              {!state.devices.length && <p class="dialog-detail">등록된 휴대폰이 없어요.</p>}
+              {!state.devices.length && <p class="phone-note">등록된 휴대폰이 없어요.</p>}
               {state.devices.map((d) => (
                 <div class="phone-row" key={d.id}>
                   <div>
                     {d.name}
-                    <div class="dialog-hint">
+                    <div class="phone-note">
                       {d.seen && Date.now() - d.seen < 15000
                         ? "최근 연결됨"
                         : new Date(d.created).toLocaleString("ko-KR") + " 등록"}
@@ -184,15 +170,15 @@ export function MobileDialog() {
                   </div>
                   {remove === d.id ? (
                     <div class="phone-row">
-                      <button class="button quiet" onClick={() => confirm("")}>
+                      <button type="button" class="btn s quiet" onClick={() => confirm("")}>
                         취소
                       </button>
-                      <button class="button danger" disabled={busy} onClick={() => run("revoke", { id: d.id })}>
+                      <button type="button" class="btn s del" disabled={busy} onClick={() => run("revoke", { id: d.id })}>
                         권한 해제
                       </button>
                     </div>
                   ) : (
-                    <button class="button quiet" onClick={() => confirm(d.id)}>
+                    <button type="button" class="btn s quiet" onClick={() => confirm(d.id)}>
                       해제
                     </button>
                   )}
@@ -201,36 +187,39 @@ export function MobileDialog() {
             </section>
             <details>
               <summary>외부 네트워크 · Relay {state.relay ? "설정됨" : "꺼짐"}</summary>
-              <p class="dialog-detail">
+              <p class="phone-note">
                 직접 운영하는 Worky Relay를 등록하면 외부에서도 연결돼요. 변경 후 같은 Wi-Fi에서 앱을 열면 새
                 주소가 저장돼요.
               </p>
-              <label class="form-field">
-                서버 도메인
+              <label class="field">
+                <span class="label">서버 도메인</span>
                 <input
+                  class="box"
                   type="text"
                   value={relay ?? state.relay}
                   placeholder="relay.example.com"
                   onInput={(e) => changeRelay(e.currentTarget.value)}
                 />
               </label>
-              <label class="form-field">
-                Relay 등록 키
+              <label class="field">
+                <span class="label">Relay 등록 키</span>
                 <input
+                  class="box"
                   type="password"
                   autoComplete="off"
                   value={secret}
                   onInput={(e) => changeSecret(e.currentTarget.value.trim())}
                 />
               </label>
-              <div class="dialog-actions">
+              <div class="phone-row">
                 {state.relay && (
-                  <button class="button quiet" disabled={busy} onClick={() => run("relay", { relay: "" })}>
+                  <button type="button" class="btn s quiet" disabled={busy} onClick={() => run("relay", { relay: "" })}>
                     Relay 끄기
                   </button>
                 )}
                 <button
-                  class="button"
+                  type="button"
+                  class="btn s"
                   disabled={busy || !(relay ?? state.relay) || !secret}
                   onClick={() => run("relay", { relay: relay ?? state.relay, secret })}
                 >
@@ -240,13 +229,13 @@ export function MobileDialog() {
             </details>
           </>
         )}
-        {!state && !error && <p class="dialog-detail">연결 상태 확인 중…</p>}
+        {!state && !error && <p class="phone-note">연결 상태 확인 중…</p>}
         {(error || state?.error) && (
-          <div role="alert" class="dialog-error">
+          <div role="alert" class="wrong">
             {error || state?.error}
           </div>
         )}
       </div>
-    </div>
+    </Frame>
   );
 }

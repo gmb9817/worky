@@ -1,5 +1,11 @@
 // JSON messages. See ../README.md for the meaning of each one.
 // The Go side lives in daemon/internal/protocol. Change both together.
+import type { AccountList, AccountMethods } from "./accounts.ts";
+import type { DeviceEvents, DeviceMethods } from "./devices.ts";
+import type { AgentChanged, AgentMethods, AgentOutput, SessionAgent } from "./agent.ts";
+import type { FolderEvents, FolderMethods } from "./folders.ts";
+import type { ManagedSession, RunCommands, RunQueries, RunReceipt } from "./runs.ts";
+import type { Team, TeamMethods } from "./team.ts";
 
 /** Newest protocol version this package speaks. */
 export const PROTOCOL_VERSION = 1;
@@ -35,6 +41,8 @@ export type ErrorCode =
   | "git_failed"
   | "in_use"
   | "busy"
+  | "unavailable"
+  | "limit_reached"
   | "internal";
 
 export interface ProtocolError {
@@ -55,6 +63,9 @@ export type Activity = "busy" | "idle";
 export type SessionState = "working" | "waiting" | "done";
 
 export interface Session {
+  managed?: ManagedSession;
+  /** An unanswered question from this process, never a shell command. */
+  question?: { id: string; message: string; waiting: boolean };
   id: string;
   name: string;
   cwd: string;
@@ -81,6 +92,19 @@ export interface Session {
   stateAt: string | null;
   /** The model the program says it uses, or "". */
   model: string;
+  /** Id of the account the session's agent runs with. */
+  account?: string;
+  /** Id of the conversation the agent is in, when it can go on with it. */
+  conversation?: string;
+  /** The agent's last turn ended because its account had reached a limit. */
+  limited?: boolean;
+  /** `agent.open` can show the conversation of the agent. */
+  readable?: boolean;
+  /** The subagents that run now. */
+  agents?: SessionAgent[];
+  /** The daemon ended the agent because it had nothing to do. The session is
+   * exited, and goes on with `session.restart` and `resume`. */
+  asleep?: boolean;
 }
 
 /** Body of `POST /v1/report/<key>`. What is left out stays as it was. */
@@ -88,27 +112,12 @@ export interface Report {
   /** "none" takes back the state and the model. */
   state?: SessionState | "none";
   model?: string;
-}
-
-/** A network interface other machines could reach the daemon over. */
-export interface NetworkInterface {
-  /** "tailscale" for Tailscale's, on every system. */
-  id: string;
-  name: string;
-  tailscale: boolean;
-  /** Without the port. Empty while the interface is down. */
-  addresses: string[];
-  shared: boolean;
-  /** True when the daemon was started to listen there. It then stays shared. */
-  fixed: boolean;
-  /** Why the daemon does not listen there although it should, or "". */
-  error: string;
-}
-
-export interface NetworkResult {
-  port: number;
-  /** Tailscale's first, then by name. */
-  interfaces: NetworkInterface[];
+  /** Id of the conversation the agent is in. */
+  conversation?: string;
+  /** Whether the last turn ended because the account had reached a limit. */
+  limited?: boolean;
+  /** Goes with the state: nothing is left in the background or scheduled. */
+  settled?: boolean;
 }
 
 /** A git repository the daemon has been told about. */
@@ -128,6 +137,8 @@ export interface Worktree {
   main: boolean;
   /** What is being worked on there, or "". */
   title: string;
+  /** Made without Worky, and nobody has worked in it here. */
+  foreign?: boolean;
 }
 
 export interface WorktreeCreateParams {
@@ -156,6 +167,10 @@ export interface FsEntry {
   /** For a link, what it leads to. */
   type: FileType;
   link: boolean;
+  /** True for a directory that holds a Git checkout. */
+  repo?: boolean;
+  /** The branch that checkout is on. Absent when it is on none. */
+  branch?: string;
 }
 
 export interface FsListResult {
@@ -316,6 +331,11 @@ export interface HelloParams {
 }
 
 export interface HelloResult {
+  /** Installed agents accepting a direct task through session.create. */
+  taskAgents?: string[];
+  storeId?: string;
+  capabilities?: string[];
+  runSlots?: number;
   /** The version the daemon picked for this connection. */
   protocol: number;
   clientId: string;
@@ -324,19 +344,29 @@ export interface HelloResult {
 }
 
 export interface SessionCreateParams {
+  /** Only the explicit Claude launcher can request a per-session status line. */
+  claudeStatusLine?: boolean;
   cwd: string;
   cols: number;
   rows: number;
   /** Argument vector. Omit to run the user's default shell. */
   command?: string[];
+  /** Only with a hello.taskAgents launcher. task.options.v1 accepts the built-in launch options. */
+  task?: string;
   env?: Record<string, string>;
   name?: string;
+  /** Id of the account to use. Omit for the one set for `cwd`. */
+  account?: string;
 }
 
 export interface SessionRestartParams {
   sessionId: string;
   /** Runs this in place of the session's command. */
   command?: string[];
+  /** Id of the account to use from now on. Omit to keep the one there is. */
+  account?: string;
+  /** Goes on with the session's `conversation`. */
+  resume?: boolean;
 }
 
 export interface TerminalAttachParams {
@@ -361,31 +391,116 @@ export interface TerminalResizeParams {
 
 type Empty = Record<string, never>;
 
+/** A model one of the host's agents says it can use. */
+export interface AgentModel {
+  id: string;
+  name: string;
+  /** The efforts it takes, the least first. */
+  efforts: string[];
+  /** The one it uses when none is set. */
+  effort?: string;
+  /** Whether it has a faster tier. */
+  fast: boolean;
+}
+
+/** What an agent uses for what it is not started with, as far as the settings
+ * that its user keeps for all projects say. */
+export interface AgentDefaults {
+  model?: string;
+  effort?: string;
+  /** By the id of a model, for an agent that keeps one for each. It is "" for a
+   * model that the settings know without one. */
+  efforts?: Record<string, string>;
+}
+
+export interface HostInfo {
+  /** By program name. */
+  defaults?: Record<string, AgentDefaults>;
+  /** By program name. Only agents that keep such a list are in it. */
+  models?: Record<string, AgentModel[]>;
+  claudeStatusLine?: string;
+  programs: Record<string, string>;
+  shell: string;
+  /** Minutes an agent rests before it is put to sleep, or 0 for never. */
+  sleepAfter?: number;
+}
+
+export interface Repository {
+  root: string;
+  worktree: string;
+  branch: string | null;
+  count: number;
+}
+
+export interface GitRemote {
+  remotes: string[];
+  remote: string;
+  fetchUrl: string;
+  pushUrl: string;
+  head: string;
+  branch: string;
+  target: string;
+  tracking: string;
+  dirty: boolean;
+  known: boolean;
+  ahead: number;
+  behind: number;
+  outgoing: string[];
+  incoming: string[];
+}
+
+export interface GitSyncParams {
+  path: string;
+  remote: string;
+  action: "fetch" | "pull" | "push";
+  address: string;
+  branch: string;
+  target: string;
+  head: string;
+}
+
+export interface RateWindow {
+  usedPercent: number | null;
+  windowDurationMins?: number;
+  resetsAt?: number;
+}
+
 /** Every method, with its params and result. */
-export interface Methods {
+export interface Methods extends RunCommands, RunQueries, AccountMethods, AgentMethods, TeamMethods, DeviceMethods, FolderMethods {
+  "host.info": { params: Empty; result: HostInfo };
+  "project.inspect": { params: { path: string }; result: Repository };
+  "project.init": { params: { path: string; branch: string; existing: boolean }; result: { project: Project } };
+  "project.clone": { params: { source: string; path: string }; result: { project: Project } };
+  "usage.codex": { params: Empty; result: { primary: RateWindow | null; secondary: RateWindow | null } };
+  "usage.agy": { params: Empty; result: { primary: RateWindow | null; secondary: RateWindow | null } };
   hello: { params: HelloParams; result: HelloResult };
   "daemon.stop": { params: Empty; result: Empty };
   "session.list": { params: Empty; result: { sessions: Session[] } };
   "session.create": { params: SessionCreateParams; result: { session: Session } };
+  "session.answer": { params: { sessionId: string; decisionId: string; choice: string }; result: Empty };
   "session.rename": { params: { sessionId: string; name: string }; result: Empty };
   "session.restart": { params: SessionRestartParams; result: { session: Session } };
   "session.close": { params: { sessionId: string }; result: Empty };
+  "session.sleepAfter": { params: { minutes: number }; result: Empty };
   "terminal.attach": { params: TerminalAttachParams; result: TerminalAttachResult };
   "terminal.detach": { params: { channel: number }; result: Empty };
   "terminal.resize": { params: TerminalResizeParams; result: Empty };
-  "network.list": { params: Empty; result: NetworkResult };
-  "network.share": { params: { interfaces: string[] }; result: NetworkResult };
   "project.list": { params: Empty; result: { projects: Project[] } };
   "project.add": { params: { path: string }; result: { project: Project } };
   "project.rename": { params: { projectId: string; name: string }; result: Empty };
   "project.remove": { params: { projectId: string }; result: Empty };
   "worktree.create": { params: WorktreeCreateParams; result: { worktree: Worktree } };
+  "worktree.keep": { params: { projectId: string; path: string }; result: Empty };
   "worktree.rename": { params: { projectId: string; path: string; title: string }; result: Empty };
   "worktree.remove": { params: WorktreeRemoveParams; result: Empty };
   "fs.roots": { params: Empty; result: { roots: string[]; home: string } };
   "fs.list": { params: { path: string }; result: FsListResult };
   "fs.stat": { params: { path: string }; result: FsStatResult };
   "fs.read": { params: FsReadParams; result: FsReadResult };
+  "fs.save": {
+    params: { path: string; upload: string; data: string; offset: number; size: number; expect?: string; exclusive?: boolean };
+    result: { size: number; version: string };
+  };
   "fs.write": { params: FsWriteParams; result: { size: number; version: string } };
   "fs.mkdir": { params: { path: string }; result: Empty };
   "fs.rename": { params: { from: string; to: string }; result: Empty };
@@ -393,6 +508,9 @@ export interface Methods {
   "fs.watch": { params: { path: string }; result: { watch: number } };
   "fs.unwatch": { params: { watch: number }; result: Empty };
   "fs.search": { params: FsSearchParams; result: FsSearchResult };
+  "git.remote": { params: { path: string; remote?: string }; result: GitRemote };
+  "git.remoteAdd": { params: { path: string; remote: string; address: string }; result: Empty };
+  "git.sync": { params: GitSyncParams; result: { changed: boolean; trackingFailed: boolean } };
   "git.status": { params: { path: string }; result: GitStatus };
   "git.stage": { params: GitFilesParams; result: Empty };
   "git.unstage": { params: GitFilesParams; result: Empty };
@@ -410,7 +528,13 @@ export interface Methods {
 export type Method = keyof Methods;
 
 /** Every event, with its data. */
-export interface Events {
+export interface Events extends DeviceEvents, FolderEvents {
+  "run.changed": RunReceipt;
+  "account.changed": AccountList;
+  "agent.changed": AgentChanged;
+  "agent.output": AgentOutput;
+  "team.changed": { team: Team };
+  "team.removed": { teamId: string };
   "session.created": { session: Session };
   "session.updated": { session: Session };
   "session.closed": { sessionId: string };

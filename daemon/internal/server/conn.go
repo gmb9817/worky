@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/sirin-interact/worky/daemon/internal/auth"
+	"github.com/sirin-interact/worky/daemon/internal/device"
+	"github.com/sirin-interact/worky/daemon/internal/files"
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 	"github.com/sirin-interact/worky/daemon/internal/session"
 )
@@ -43,13 +46,19 @@ type outgoing struct {
 
 // conn is one client connection.
 type conn struct {
-	srv    *server
-	ws     *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
+	uploads files.Uploads
+	agents  agentConn // see agent.go
+	srv     *server
+	ws      *websocket.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
 
-	remote   string // where the client is, for the log
-	clientID string
+	remote    string // where the client is, for the log
+	byKey     bool   // a device that was let in by its key, and shows no token
+	own       bool   // an app or a command on this machine
+	clientID  string
+	runListen atomic.Bool
+	runHints  map[string]int64 // latest seq while a hint is queued, under mu
 
 	control chan outgoing // JSON messages waiting to be sent
 	wake    chan struct{} // signals that a channel may have a frame to send
@@ -63,6 +72,9 @@ type conn struct {
 	watches     map[uint32]*dirWatch  // nil once the connection is over
 	trees       map[uint32]*treeWatch // nil once the connection is over
 	nextWatch   uint32
+
+	// lastLook is the last search for folders. Only the read loop has it.
+	lastLook *looking
 
 	// slots holds one entry for each request running beside the read loop,
 	// and waiting counts those together with the ones that wait for a slot.
@@ -86,10 +98,13 @@ func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(maxHello)
 
 	ctx, cancel := context.WithCancel(r.Context())
+	_, byKey := device.From(r.Context())
 	c := &conn{
 		srv:      s,
 		ws:       ws,
 		remote:   r.RemoteAddr,
+		byKey:    byKey,
+		own:      !byKey && fromHere(r),
 		ctx:      ctx,
 		cancel:   cancel,
 		control:  make(chan outgoing, controlQueue),
@@ -117,8 +132,22 @@ func (c *conn) serve() {
 	}
 	defer c.srv.Sessions.Subscribe(forward)()
 	defer c.srv.Projects.Subscribe(forward)()
+	if c.srv.Accounts != nil {
+		defer c.srv.Accounts.Subscribe(forward)()
+	}
+	if c.srv.Teams != nil {
+		defer c.srv.Teams.Subscribe(forward)()
+	}
+	if c.srv.Devices != nil && c.own {
+		defer c.srv.Devices.Subscribe(forward)()
+	}
+	if c.srv.Runs != nil {
+		c.runHints = make(map[string]int64)
+		defer c.srv.Runs.Subscribe(c.runChanged)()
+	}
 	defer c.detachAll()
 	defer c.unwatchAll()
+	defer c.closeAgents()
 
 	go c.writeLoop()
 	go c.pingLoop()
@@ -163,7 +192,7 @@ func (c *conn) handshake() bool {
 			Code: protocol.ErrInvalidRequest, Message: "malformed hello",
 		})
 	}
-	if !auth.Equal(params.Token, c.srv.Token) {
+	if !c.byKey && !auth.Equal(params.Token, c.srv.Token) {
 		slog.Warn("a client came with a wrong token", "remote", c.remote)
 		return reject(protocol.CloseUnauthorized, &protocol.Error{
 			Code: protocol.ErrUnauthorized, Message: "wrong token",
@@ -181,10 +210,33 @@ func (c *conn) handshake() bool {
 	c.clientID = session.NewClientID()
 	hostname, _ := os.Hostname()
 	result := protocol.HelloResult{
-		Protocol: version,
-		ClientID: c.clientID,
-		Daemon:   protocol.Program{Name: "workyd", Version: c.srv.Version},
-		Host:     protocol.Host{Hostname: hostname, OS: protocol.HostOS(runtime.GOOS)},
+		Protocol:     version,
+		ClientID:     c.clientID,
+		Daemon:       protocol.Program{Name: "workyd", Version: c.srv.Version},
+		Host:         protocol.Host{Hostname: hostname, OS: protocol.HostOS(runtime.GOOS)},
+		Capabilities: append(slices.Clone(protocol.DesktopMethods), protocol.TaskOptionsV1, protocol.MethodSessionAnswer),
+		TaskAgents:   session.TaskAgents(),
+	}
+	result.Capabilities = append(result.Capabilities, protocol.FolderMethods...)
+	if c.srv.Accounts != nil {
+		result.Capabilities = append(result.Capabilities, protocol.AccountMethods...)
+	}
+	if c.srv.Agents != nil {
+		result.Capabilities = append(result.Capabilities, protocol.AgentMethods...)
+	}
+	if c.srv.Teams != nil {
+		result.Capabilities = append(result.Capabilities, protocol.TeamMethods...)
+	}
+	if c.srv.Devices != nil && c.own {
+		result.Capabilities = append(result.Capabilities, protocol.DeviceMethods...)
+	}
+	if runs := c.srv.Runs; runs != nil {
+		result.Capabilities = append(result.Capabilities, protocol.OrchestrationV1, protocol.MethodRunExtend, "run.strictPaths", "run.list.openOnly")
+		if c.srv.Runs.HasWorkerAPI() {
+			result.Capabilities = append(result.Capabilities, "worker.inbox")
+		}
+		result.StoreID = runs.StoreID()
+		result.RunSlots = runs.Capacity()
 	}
 	err = c.ws.Write(ctx, websocket.MessageText, mustMarshal(protocol.Response{ID: req.ID, Result: mustMarshal(result)}))
 	return err == nil
@@ -215,7 +267,8 @@ func (c *conn) sendThen(v any, then func()) {
 func (c *conn) readLoop() {
 	for {
 		typ, data, err := c.ws.Read(c.ctx)
-		if err != nil {
+		// What came before the end is not looked at after it.
+		if err != nil || c.ctx.Err() != nil {
 			return
 		}
 		if typ == websocket.MessageBinary {
@@ -264,6 +317,12 @@ func (c *conn) handleFrame(data []byte) bool {
 	c.mu.Unlock()
 
 	if accept && (frame.Type == protocol.FrameInput || frame.Type == protocol.FrameReply) {
+		if frame.Type == protocol.FrameInput {
+			if owner := ch.sess.Info().Managed; owner != nil && owner.Verifier {
+				return true
+			}
+			ch.sess.Typed(frame.Payload)
+		}
 		ch.sess.Input(frame.Payload)
 	}
 	return true
@@ -294,6 +353,12 @@ func (c *conn) dispatch(req protocol.Request) (result any, then func(), perr *pr
 	}
 
 	switch req.Method {
+	case protocol.MethodRunSubscribe:
+		if c.srv.Runs == nil {
+			return nil, nil, protocol.Errorf(protocol.ErrUnknownMethod, "run support unavailable")
+		}
+		c.runListen.Store(true)
+		return empty{}, nil, nil
 	case protocol.MethodSessionList:
 		return protocol.SessionListResult{Sessions: sessions.List()}, nil, nil
 
@@ -307,6 +372,13 @@ func (c *conn) dispatch(req protocol.Request) (result any, then func(), perr *pr
 			return nil, nil, perr
 		}
 		return protocol.SessionResult{Session: s.Info()}, nil, nil
+
+	case protocol.MethodSessionAnswer:
+		p, perr := decode[protocol.SessionAnswerParams](req)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		return empty{}, nil, sessions.Answer(p)
 
 	case protocol.MethodSessionRename:
 		params, perr := decode[protocol.SessionRenameParams](req)
@@ -331,6 +403,13 @@ func (c *conn) dispatch(req protocol.Request) (result any, then func(), perr *pr
 		}
 		return protocol.SessionResult{Session: s.Info()}, nil, nil
 
+	case protocol.MethodSessionSleep:
+		params, perr := decode[protocol.SessionSleepParams](req)
+		if perr == nil {
+			perr = sessions.SetSleepAfter(params.Minutes)
+		}
+		return empty{}, nil, perr
+
 	case protocol.MethodTerminalAttach:
 		params, perr := decode[protocol.TerminalAttachParams](req)
 		if perr != nil {
@@ -346,6 +425,7 @@ func (c *conn) dispatch(req protocol.Request) (result any, then func(), perr *pr
 		ch, head := newChannel(id, s, s.Log, params.FromOffset, params.Backlog)
 		c.channels[id] = ch
 		c.mu.Unlock()
+		s.Shown(1)
 		// The client learns the channel id from the response, so no frame
 		// for the channel may be sent before it.
 		return protocol.TerminalAttachResult{Channel: id, Head: head}, func() { c.activate(ch) }, nil
@@ -422,6 +502,7 @@ func (c *conn) detach(id uint32) bool {
 // removeLocked forgets a channel. The caller holds c.mu.
 func (c *conn) removeLocked(ch *channel) {
 	delete(c.channels, ch.id)
+	ch.sess.Shown(-1)
 	if !ch.active {
 		return
 	}

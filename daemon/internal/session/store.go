@@ -40,10 +40,16 @@ type stored struct {
 	Title      string            `json:"title,omitempty"`
 	ActivityAt string            `json:"activityAt"`
 	Offset     uint64            `json:"offset"`
+	StatusLine bool              `json:"statusLine,omitempty"`
+	Account    string            `json:"account,omitempty"`
+	// Conversation is what the agent talked about, by its ID.
+	Conversation string `json:"conversation,omitempty"`
+	Asleep       bool   `json:"asleep,omitempty"`
 }
 
 type storedFile struct {
-	Sessions []stored `json:"sessions"`
+	Sessions   []stored `json:"sessions"`
+	SleepAfter *int     `json:"sleepAfter,omitempty"`
 }
 
 // Open returns a Manager with the sessions saved in file, all of them exited.
@@ -54,6 +60,9 @@ func Open(file string, logOptions termlog.Options) (*Manager, error) {
 	saved, err := statefile.Load[storedFile](file)
 	if err != nil {
 		return nil, err
+	}
+	if saved.SleepAfter != nil {
+		m.sleepAfter = *saved.SleepAfter
 	}
 	for _, st := range saved.Sessions {
 		if st.ID == "" || !validSize(st.Cols, st.Rows) || len(st.Command) == 0 {
@@ -76,7 +85,7 @@ func (m *Manager) restore(st stored) *Session {
 	s := &Session{
 		mgr:      m,
 		Log:      termlog.New(logOptions),
-		spec:     spec{cwd: st.Cwd, env: st.Env},
+		spec:     spec{cwd: st.Cwd, env: st.Env, statusLine: st.StatusLine, account: st.Account, conversation: st.Conversation},
 		task:     taskOf(st.Title),
 		ended:    make(chan struct{}),
 		reserved: st.Offset + offsetReserve,
@@ -93,10 +102,19 @@ func (m *Manager) restore(st stored) *Session {
 			Title:      st.Title,
 			Activity:   protocol.ActivityIdle,
 			ActivityAt: st.ActivityAt,
+			Account:    st.Account,
+
+			Conversation: st.Conversation,
+			Asleep:       st.Asleep,
 		},
 	}
 	if !st.Shell {
 		s.spec.command = st.Command
+	}
+	if own := string(AgentOf(st.Command[0])); st.Account == "" && own != "" {
+		// Saved before there were accounts, when agents had but their own
+		// login.
+		s.spec.account, s.info.Account = own, own
 	}
 	return s
 }
@@ -109,7 +127,8 @@ func (s *Session) stored() stored {
 		Command: s.info.Command, Shell: len(s.spec.command) == 0, Env: s.spec.env,
 		Cols: s.info.Cols, Rows: s.info.Rows, ExitCode: s.info.ExitCode,
 		CreatedAt: s.info.CreatedAt, Title: s.info.Title, ActivityAt: s.info.ActivityAt,
-		Offset: s.reserved,
+		Offset: s.reserved, StatusLine: s.spec.statusLine, Account: s.spec.account,
+		Conversation: s.spec.conversation, Asleep: s.info.Asleep,
 	}
 }
 
@@ -132,8 +151,16 @@ func (m *Manager) save() {
 	if m.file == "" || m.frozen {
 		return
 	}
-	out := storedFile{Sessions: []stored{}}
+	m.mu.Lock()
+	sleepAfter := m.sleepAfter
+	m.mu.Unlock()
+	out := storedFile{Sessions: []stored{}, SleepAfter: &sleepAfter}
 	for _, s := range m.all() {
+		// The scheduler owns recovery. Worker environments contain one-use
+		// credentials and must never become restartable terminal sessions.
+		if s.Info().Managed != nil {
+			continue
+		}
 		out.Sessions = append(out.Sessions, s.stored())
 	}
 	if err := statefile.Write(m.file, out); err != nil {

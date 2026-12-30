@@ -14,26 +14,36 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/sirin-interact/worky/daemon/internal/account"
+	"github.com/sirin-interact/worky/daemon/internal/agentview"
 	"github.com/sirin-interact/worky/daemon/internal/auth"
+	"github.com/sirin-interact/worky/daemon/internal/claude"
+	"github.com/sirin-interact/worky/daemon/internal/codex"
+	"github.com/sirin-interact/worky/daemon/internal/device"
+	"github.com/sirin-interact/worky/daemon/internal/folders"
 	"github.com/sirin-interact/worky/daemon/internal/lockfile"
 	"github.com/sirin-interact/worky/daemon/internal/logfile"
+	"github.com/sirin-interact/worky/daemon/internal/orchestration"
+	"github.com/sirin-interact/worky/daemon/internal/peer"
 	"github.com/sirin-interact/worky/daemon/internal/project"
 	"github.com/sirin-interact/worky/daemon/internal/server"
 	"github.com/sirin-interact/worky/daemon/internal/session"
-	"github.com/sirin-interact/worky/daemon/internal/share"
 	"github.com/sirin-interact/worky/daemon/internal/statefile"
+	"github.com/sirin-interact/worky/daemon/internal/team"
 	"github.com/sirin-interact/worky/daemon/internal/termlog"
 	"github.com/sirin-interact/worky/daemon/internal/userenv"
 	"github.com/sirin-interact/worky/daemon/internal/watch"
+	"github.com/sirin-interact/worky/daemon/internal/workercli"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -61,13 +71,22 @@ const (
 const usage = `workyd is the daemon that owns the sessions of Worky on this machine.
 
   workyd [flags]                   run the daemon
-  workyd status                    say whether it runs, and where it can be reached
+  workyd status                    say whether it runs, and what uses it
+  workyd link                      let another device in, with a link and a QR code
+  workyd devices                   list the devices that may come in
+  workyd devices remove NAME       lock one of them out
   workyd stop                      end it and the programs in its sessions
-  workyd token                     print the token a client needs
+  workyd token                     print the token a client on this machine needs
   workyd service install [flags]   have the system run it (Linux and macOS)
   workyd service restart           end it and start it again, as after an update
   workyd service uninstall         undo the installation
   workyd report                    tell the daemon what an agent is doing, from a hook
+  workyd ask [--async] "question"  ask from a Worky task
+  workyd check ID | wait ID        check for an answer or wait for it
+  workyd share TASK TOPIC "fact"   send one update to a worker in this run
+  workyd inbox                     see peers, pending updates and receipts
+  workyd ack SEQ applied|skipped    report how you handled an update
+  workyd usage claude              keep an agent's usage limits, from its status line
   workyd version                   print the version
 
 The commands take -config-dir if the daemon was started with it.
@@ -80,8 +99,24 @@ var commands = map[string]func(args []string) error{
 	"status":  func(args []string) error { return status(args, os.Stdout) },
 	"stop":    func(args []string) error { return stop(args, os.Stdout) },
 	"token":   func(args []string) error { return printToken(args, os.Stdout) },
+	"link":    func(args []string) error { return linkDevice(args, os.Stdout, takesColours(os.Stdout)) },
+	"devices": func(args []string) error { return devices(args, os.Stdout) },
 	"service": func(args []string) error { return service(args, os.Stdout) },
 	"report":  func(args []string) error { return report(args, os.Stdin) },
+	"ask":     func(args []string) error { return workercli.Run("ask", args) },
+	"check":   func(args []string) error { return workercli.Run("check", args) },
+	"wait":    func(args []string) error { return workercli.Run("wait", args) },
+	"note":    func(args []string) error { return workercli.Run("note", args) },
+	"share":   func(args []string) error { return workercli.Run("share", args) },
+	"inbox":   func(args []string) error { return workercli.Run("inbox", args) },
+	"ack":     func(args []string) error { return workercli.Run("ack", args) },
+	"usage": func(args []string) error {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		return importUsage(args, home, account.Of(os.Getenv("CLAUDE_CONFIG_DIR")), os.Stdin, os.Stdout)
+	},
 	"version": func([]string) error { fmt.Println(buildVersion()); return nil },
 	"help":    func([]string) error { help(os.Stdout); return nil },
 	// What the daemon has the user's shell run. See package userenv.
@@ -112,6 +147,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	beFrugal()
 	if err := run(ctx, o); err != nil {
 		slog.Error("workyd stopped", "err", err)
 		os.Exit(1)
@@ -130,7 +166,11 @@ type options struct {
 	dir          string
 	tokenFile    string
 	share        string
+	teamShare    string
 	allowOrigins string
+	search       string
+	runSlots     int
+	idleExit     time.Duration
 	// given has the flags that start another daemon the same way, whatever
 	// directory and environment that starts in.
 	given []string
@@ -144,8 +184,12 @@ func newFlags(w io.Writer) (*flag.FlagSet, *options) {
 	flags.StringVar(&o.addr, "addr", "127.0.0.1:7433", "address to listen on")
 	flags.StringVar(&o.dir, "config-dir", "", "directory for the daemon's own files (default: worky in the user's config directory)")
 	flags.StringVar(&o.tokenFile, "token-file", "", "path to the token file (default: token in the config directory)")
-	flags.StringVar(&o.share, "share", "", "comma-separated network interfaces to listen on as well, such as tailscale; used in place of the choice made in the app")
+	flags.StringVar(&o.share, "share", "", "does nothing any more; workyd link connects other devices")
+	flags.StringVar(&o.teamShare, "team-share", "all", "comma-separated network interfaces on which other devices and the members of a team reach this one, such as tailscale; all: every private one, none: this machine only")
 	flags.StringVar(&o.allowOrigins, "allow-origin", "", "comma-separated web origins that may connect besides the app, such as a dev server")
+	flags.StringVar(&o.search, "search", "all", "where folders are looked for by name: on all disks of this machine, or in the user's home only")
+	flags.IntVar(&o.runSlots, "run-slots", 2, "maximum simultaneous active workers and verifiers (1-16)")
+	flags.DurationVar(&o.idleExit, "idle-exit", 0, "end after this long without a client or a session (0: never)")
 	return flags, o
 }
 
@@ -166,8 +210,17 @@ func parseOptions(args []string, w io.Writer) (*options, error) {
 
 // complete fills in what the flags leave open.
 func (o *options) complete(flags *flag.FlagSet) (err error) {
+	if o.runSlots < 1 || o.runSlots > 16 {
+		return fmt.Errorf("-run-slots must be between 1 and 16")
+	}
+	if o.search != "all" && o.search != "home" {
+		return errors.New("-search must be all or home")
+	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if o.idleExit < 0 {
+		return errors.New("idle-exit must not be negative")
 	}
 	if o.dir, err = configDir(o.dir); err != nil {
 		return err
@@ -182,7 +235,7 @@ func (o *options) complete(flags *flag.FlagSet) (err error) {
 	o.given = []string{"-config-dir=" + o.dir}
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "config-dir":
+		case "config-dir", "share":
 		case "token-file":
 			o.given = append(o.given, "-token-file="+o.tokenFile)
 		default:
@@ -276,6 +329,19 @@ func list(value string) []string {
 	return out
 }
 
+// beFrugal has Go take less memory than it would for a server. The daemon runs
+// all day next to what the user is working with, and mostly waits. What it does
+// takes little computing, so collecting garbage more often, and for four
+// processors rather than all there are, is not felt.
+func beFrugal() {
+	if os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(min(runtime.GOMAXPROCS(0), 4))
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+}
+
 // run is the daemon. It ends with ctx, or when a client asks for that.
 func run(ctx context.Context, o *options) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -311,6 +377,7 @@ func run(ctx context.Context, o *options) error {
 	defer func() { _ = statefile.Remove(runFile) }()
 	// Before anything is run, git included. A client that connects meanwhile
 	// waits.
+	account.ForgetInherited()
 	environment := userenv.New()
 	environment.Update()
 	watcher, err := watch.New()
@@ -323,6 +390,9 @@ func run(ctx context.Context, o *options) error {
 		return fmt.Errorf("load projects: %w", err)
 	}
 	defer projects.Close()
+	// They end after the terminals that show them.
+	codexes := codex.NewServers(filepath.Join(dir, "codex"))
+	defer codexes.Close()
 	sessions, err := session.Open(filepath.Join(dir, "sessions.json"), termlog.Options{})
 	if err != nil {
 		return fmt.Errorf("load sessions: %w", err)
@@ -330,32 +400,76 @@ func run(ctx context.Context, o *options) error {
 	defer sessions.Shutdown()
 	sessions.SetEnvironment(environment)
 	sessions.SetHold(outputHold)
+	go sessions.Doze(ctx)
 	if executable, err := os.Executable(); err == nil {
 		sessions.SetReporting("http://"+localAddr(ln.Addr())+"/v1/report/", executable)
+		sessions.SetHooks("http://"+localAddr(ln.Addr())+"/v1/hook", claude.Works)
+		go claude.Prepare()
+	}
+	sessions.SetCodex(codexes.Start)
+	// The agents that the app can show, each by its own source.
+	agents := agentview.New(sessions, filepath.Join(dir, "sent"), claude.New, codexes.New)
+	defer agents.Close()
+	accounts, err := account.Open(account.Options{
+		File: filepath.Join(dir, "accounts.json"), Dir: filepath.Join(dir, "accounts"), Projects: projects,
+	})
+	if err != nil {
+		return fmt.Errorf("load accounts: %w", err)
+	}
+	defer accounts.Close()
+	runs, err := orchestration.Open(dir, projects, sessions, o.runSlots)
+	if err != nil {
+		return fmt.Errorf("open run store: %w", err)
+	}
+	defer runs.Close()
+	runs.BindWorkerAPI(ln.Addr())
+
+	teamShare := list(o.teamShare)
+	if slices.Contains(teamShare, "none") {
+		teamShare = nil
+	}
+	if o.share != "" {
+		slog.Warn("-share does nothing any more: workyd link connects other devices, over an encrypted connection")
+	}
+	// Nothing else depends on these three.
+	var teams *team.Manager
+	var devices *device.Manager
+	port, err := peer.New(peer.Options{File: filepath.Join(dir, "teams", "identity.json"), Share: teamShare})
+	if err != nil {
+		slog.Error("teams and other devices are not available", "err", err)
+	} else {
+		defer port.Close()
+		if teams, err = team.Open(team.Options{
+			Dir: filepath.Join(dir, "teams"), Projects: projects, Port: port, Origin: project.Origin, UserName: project.UserName,
+		}); err != nil {
+			slog.Error("teams are not available", "err", err)
+		} else {
+			defer teams.Close()
+		}
+		if devices, err = device.Open(device.Options{File: filepath.Join(dir, "devices.json"), Port: port}); err != nil {
+			slog.Error("other devices are not available", "err", err)
+		} else {
+			defer devices.Close()
+		}
 	}
 
-	bound, err := netip.ParseAddrPort(ln.Addr().String())
-	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+	finder := folders.New
+	if o.search == "home" {
+		finder = folders.AtHome
 	}
-	sharing := share.Options{Pick: list(o.share), Addr: bound}
-	if len(sharing.Pick) == 0 {
-		sharing.File = filepath.Join(dir, "network.json")
-	}
-	sharer, err := share.New(sharing)
-	if err != nil {
-		return fmt.Errorf("load network settings: %w", err)
-	}
-	defer sharer.Close()
-
 	srv := &http.Server{
 		Handler: server.New(server.Options{
+			Runs:           runs,
+			Accounts:       accounts,
+			Teams:          teams,
+			Devices:        devices,
+			Agents:         agents,
 			Token:          token,
 			Version:        version,
 			Sessions:       sessions,
 			Projects:       projects,
 			Watcher:        watcher,
-			Sharer:         sharer,
+			Folders:        finder,
 			AllowedOrigins: list(o.allowOrigins),
 			Stop:           cancel,
 		}),
@@ -364,10 +478,21 @@ func run(ctx context.Context, o *options) error {
 		IdleTimeout: time.Minute,
 	}
 
+	if o.idleExit > 0 {
+		gate := &idleGate{next: srv.Handler, last: time.Now()}
+		srv.Handler = gate
+		go gate.wait(ctx, o.idleExit, func() bool {
+			return len(sessions.List()) > 0 || runs.Busy() || teams != nil && teams.Busy() || devices != nil && devices.Busy()
+		}, cancel)
+	}
+
 	errc := make(chan error, 1)
+	runs.Start()
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("workyd listening", "addr", ln.Addr().String(), "version", version, "token_file", o.tokenFile, "log_file", logPath)
-	sharer.Start(srv.Serve)
+	if devices != nil {
+		devices.Start(srv.Handler)
+	}
 
 	select {
 	case err := <-errc:
@@ -375,8 +500,12 @@ func run(ctx context.Context, o *options) error {
 	case <-ctx.Done():
 	}
 
-	sharer.Close()
+	if devices != nil {
+		devices.Close()
+	}
 	slog.Info("workyd is stopping")
+	runs.Stop()
+	agents.Close() // which ends the calls of hooks that wait for an answer
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

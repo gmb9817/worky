@@ -28,10 +28,11 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let config = app.path().config_dir().map_err(|e| e.to_string())?;
+        let (config, port) = crate::daemon_endpoint(app)?;
         let mut child = cmd
             .arg(dir.join("bridge.mjs"))
-            .env("WORKY_TOKEN_FILE", config.join("worky/token"))
+            .env("WORKY_TOKEN_FILE", config.join("token"))
+            .env("WORKY_WS", format!("ws://127.0.0.1:{port}/v1/ws"))
             .env("WORKY_DESKTOP_CHILD", "1")
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::piped())

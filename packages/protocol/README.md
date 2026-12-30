@@ -1,7 +1,8 @@
 # Worky protocol
 
 Protocol version 1. It covers the connection, sessions, the terminal stream,
-projects, worktrees, files, search and git.
+projects, worktrees, files, search, git and optional
+[devices](#devices) and an [agent view](#agent-view).
 
 The TypeScript types are in `src/`. The Go types are in
 `daemon/internal/protocol`. They are written by hand, so change both together.
@@ -29,11 +30,174 @@ Limits: a JSON message is at most 1 MiB. A binary frame payload is at most
 ### Security
 
 The token gives full access to the machine: a client can start any command as
-the daemon's user. The connection is not encrypted, so a daemon must only be
-reached over loopback or a network that is already trusted. See Other machines.
+the daemon's user. The connection is not encrypted, so a client uses it over
+loopback. Other machines are reached through the daemon on this one, which
+encrypts what goes between them. See [Devices](#devices).
 
 The daemon checks the `Origin` header and refuses a connection from a web page
 that is not the Worky app.
+
+## orchestration.v1
+
+The optional extension is advertised by `hello` in `capabilities` together
+with a stable `storeId` and numeric `runSlots`. A client must check for the
+capability before using the methods below. Legacy clients receive ordinary
+session events. Orchestration hints require an explicit subscription.
+See [TypeScript](src/runs.ts) and [Go](../../daemon/internal/protocol/runs.go)
+for the complete JSON shapes.
+
+| Query | Parameters and result |
+| --- | --- |
+| `run.subscribe` | Empty request and result. Enables coalesced `run.changed` hints with `{runId, seq}` on this connection. |
+| `run.list` | Optional `projectId` and `before` cursor. With `run.list.openOnly`, `openOnly: true` excludes released runs. Returns up to 50 summaries in `runs`, newest first by creation, and optional `next` for the next page. |
+| `run.get` | `runId` returns the whole plan, current tasks, attempts, optional worker `updates` and committed `seq`. |
+| `run.events` | `runId` and `afterSeq` return up to 64 consecutive events in ascending order and the current high-water `seq`. Start at zero. Use the last returned event's sequence as the next cursor. |
+| `attempt.get` | `runId` and `attemptId` return the latest recorded details of that attempt, including previous generations. |
+| `command.get` | `commandId` returns the receipt of a committed mutation. |
+
+Subscribe before listing. Refresh after reconnect and periodically to cover
+lost hints. A hint can precede the corresponding response. The authoritative
+snapshot and sequence are in `run.get`. Refresh on a gap or conflict.
+
+Mutations carry `storeId` and a fresh `commandId` (up to 128 bytes) and
+return `{runId, seq}`. Persist the whole request before sending. Replay the
+same typed parameters and method against the same store if the response is
+lost. A committed receipt wins over a stale version. Reusing the key with a
+different request is a conflict. Failed preconditions have no receipt.
+The WebSocket request ID is only local to a connection.
+
+```json
+{
+  "id": 9,
+  "method": "run.create",
+  "params": {
+    "storeId": "store_example",
+    "commandId": "example-create",
+    "plan": {
+      "projectId": "p_example",
+      "title": "Git check",
+      "base": "HEAD",
+      "limit": 1,
+      "tasks": [
+        { "id": "check", "name": "Check", "mode": "check", "verify": ["git", "status", "--short"], "approval": true }
+      ]
+    }
+  }
+}
+```
+
+- `run.create` saves a draft with a fixed base SHA. Plans have 1–16 tasks,
+  fit in 64 KiB of canonical JSON and set a positive `limit` up to `runSlots`.
+  Each task declares a non-interactive `verify` argument vector. The optional
+  `verifyTimeoutSeconds` is 1–86400 or zero for 1800 seconds.
+  `manual` and `auto` tasks also supply a worker `command` vector.
+  `dependsOn` supplies a code parent, or at least two ordered parents for
+  `merge`. `after` only gates execution. `check` verifies its input directly.
+  All edges require a passed parent. `paths` warns about overlap and
+  `outputs` requires files in the resulting commit.
+  With the `run.strictPaths` capability, `auto` and `merge` tasks may enable
+  `strictPaths` for a nonempty exact file list in `paths`. The complete
+  committed diff must be nonempty and within that list. Renames check
+  both paths. The optional summary flag `scoped` identifies runs containing
+  such tasks. This check does not sandbox the worker.
+  For the exact verifier `["git","diff","--check","{input}","{output}","--"]`
+  on scoped tasks, the daemon compares committed trees without external
+  diff tools. It leaves `verifyPath` empty and creates no verifier session.
+- With the `run.extend` capability, send `runId`, `expectedSeq` and a nonempty
+  `tasks` array to append work to a draft, running or attention run. Normal
+  graph and size limits apply to the combined plan. New edits overlapping
+  other declared paths need explicit ordering. The optional `joinInto` ID
+  adds new independent scoped edits to an unstarted scoped merge's inputs
+  and file list. A merge with an assigned attempt cannot be changed.
+  The base, workers and attempts stay unchanged. Reload on a sequence conflict.
+- `run.start`, `run.cancel` and `run.release` require `runId` and
+  `expectedSeq`. Release is final, requires a finished run with no occupied
+  slots, and removes reservations without deleting files or history.
+- Task mutations address `runId`, `taskId`, `attemptId` and `generation`.
+  `attempt.report` submits a manual or resolved merge result with an optional
+  `message`. `attempt.ask` declares that the worker is waiting for the
+  decision in `message`. The live attempt keeps its session and checkout but
+  gives up its execution slot. A user registering a question manually must
+  first ensure the interactive program is waiting. Such questions have
+  `decision.manual` set. Resolving them records a choice without writing it
+  to the interactive program.
+  `attempt.resolveUnknown` requires a `message` documenting termination.
+  `task.retry` queues a failed task for a new, isolated attempt.
+- The `reason` of a worker that exits with an error ends with the last line it
+  printed. When that says that Claude Code or Codex ran into a usage limit,
+  the run lists the agent in `limited` and is in `attention`. Its other `ready`
+  tasks are held, across restarts too. Tasks of other agents and running ones
+  go on. Retrying a task of that agent removes it from `limited` and releases
+  the tasks held for it. The daemon never does that by itself.
+- `decision.resolve` adds `decisionId` and `choice`. Questions take free text.
+  If no slot is available, the stored answer puts the task in `resume_ready`
+  until both limits permit it to resume. A `resumed` event records the return
+  to `running` on the original attempt. Only then may the waiting worker
+  receive the answer. Manual questions never inject text into a PTY.
+  Approval also requires `artifactId` equal to the verified commit SHA and
+  a choice of `approve` or `reject`. Messages and choices are limited to
+  1024 JSON-encoded bytes each, excluding enclosing quotes.
+
+Managed sessions include `managed: {runId, taskId, attemptId, verifier}`.
+Use `run.cancel` to stop active managed sessions. User input frames to
+verifiers are ignored. Removing reserved worktrees or projects returns
+`in_use` until release. Unconfirmed launches or exits hold their slots
+across restart. The owner must verify termination before resolving them.
+
+Workers on a loopback-capable listener also receive an ephemeral
+`WORKY_WORKER_URL` and `WORKY_WORKER_TOKEN` for local `POST /v1/worker`.
+The endpoint accepts a bearer grant, no browser origin, and a single JSON
+object with `kind` and its arguments. The helper executable is in `WORKYD`. The
+grant identifies one process or attempt and cannot log in to the daemon.
+Worktrees do not isolate untrusted code running as the same OS account.
+
+| Kind | Message | Plain-text result |
+| --- | --- | --- |
+| `note` | Managed worker summary | `ok` |
+| `ask` | Question | Blocks until answered and allowed to resume |
+| `ask-async` | Question | Decision ID, task stays running with its slot |
+| `check` | Decision ID | Empty while pending, otherwise the answer |
+| `wait` | Decision ID | Answer, yielding the managed slot only if pending |
+
+The CLI spells `ask-async` as `ask --async` and wraps `check` in JSON with
+`pending` and an optional `answer`. There is one open question per worker.
+A pending `decision.async` can coexist with a running task. An unanswered
+question prevents acceptance of the result. `WORKY_INPUTS` carries a bounded
+JSON handoff from the dependencies.
+
+### Worker inbox
+
+Daemons offering `worker.inbox` accept three additional request kinds on
+the local worker endpoint. Only a running managed worker can call these.
+Its grant identifies the run, sender and current attempt. A direct session
+or verifier cannot access this channel.
+
+| Kind | Additional fields | Plain-text result |
+| --- | --- | --- |
+| `share` | `to` (one other worker task ID), `topic`, `message` | Send event sequence number |
+| `inbox` | None | JSON with `peers` (available task IDs, names and statuses), pending `updates` and own `sent` receipts (`seq`, `to`, `state`) |
+| `ack` | `seq` (send sequence), `message` (`applied` or `skipped`) | `ok` |
+
+Each update has `seq`, `from`, `to`, `topic`, `message` and `state`. Topics are
+`interface`, `change`, `decision`, `result` and `blocker`. Send at most 512
+JSON-encoded bytes on one line. Repeating the latest identical fact for the
+same sender, recipient and topic returns its ID while retained. Queued and
+waiting recipients can receive messages without taking an execution slot.
+
+A send starts as `sent`. The first inbox request marks it `fetched`. It stays
+in the inbox until the recipient reports `applied` or `skipped`. A fetched
+message may be replayed after a connection loss. An identical acknowledgement
+is idempotent. These reports are advisory and cannot approve a commit,
+resolve a question, or bypass verification. Unhandled updates expire when
+the receiver finishes, the sender fails or the run is cancelled. A retry
+clears that task's earlier updates. The run keeps up to 32 updates, evicting
+the oldest settled one first and rejecting overflow if all are pending.
+
+The existing `run.changed` hint and `run.get` serve desktop observers.
+`worker.share`, `worker.inbox` and `worker.ack` events persist with the run.
+Reading an unchanged inbox does not advance the sequence. Trusted daemon
+clients can read the full history. Worker grants see no third-party messages,
+private prompts, raw decisions or terminal output through the inbox.
 
 ## JSON messages
 
@@ -73,21 +237,23 @@ Error codes:
 
 | Code | Meaning |
 |---|---|
-| `unauthorized` | Missing or wrong token |
+| `unauthorized` | Missing or wrong token, or not a member of the team |
 | `unsupported_protocol` | The client and the daemon share no protocol version |
 | `invalid_request` | Malformed message or bad parameters |
 | `unknown_method` | The method does not exist |
-| `not_found` | The session, channel, project, worktree, watch, network interface, file or directory does not exist |
+| `not_found` | The session, channel, project, worktree, watch, view, task, device, file or directory does not exist |
 | `spawn_failed` | The session's command could not be started |
 | `already_exists` | Something is already at that path |
 | `not_empty` | The directory is not empty |
-| `permission_denied` | The daemon's user may not do that to the file |
+| `permission_denied` | The daemon's user may not do that to the file, or the device does not let this one in, or only an app on the daemon's own machine may ask for it |
 | `conflict` | The file is not at the version the client expected |
 | `io_error` | The operating system failed the file operation |
 | `not_a_repository` | The path is not in a git repository |
 | `git_failed` | git refused, or is not installed. The message is what git said |
 | `in_use` | The worktree still has sessions |
 | `busy` | Too many of the client's requests are waiting. It should wait for some answers and ask again |
+| `unavailable` | The device does not answer. Or the computer that keeps a team's list is not connected, or cannot read it |
+| `limit_reached` | A team's list, a text in it or the number of teams or devices is as large as it may be |
 | `internal` | Anything else |
 
 ## Handshake
@@ -210,6 +376,34 @@ for 30 seconds: it was interrupted, or has died. `stateAt` is when it last said 
 A client should go by `state` where there is one and by `activity` otherwise.
 See Reports.
 
+`account` is the id of the account that the session's agent runs with. It is
+left out for a program that has none. See Accounts.
+
+`conversation` is the id of the conversation that the session's Claude is in, and
+left out when it is not known. `session.restart` can go on with it once something
+has been said in it.
+
+`limited` is `true` when the last turn of the session's Claude ended because its
+provider would not take more. As a rule its account has reached a limit, which
+`account.usage` tells. It goes away when the next turn starts, and when the
+agent is started again.
+
+`readable` is `true` when `agent.open` can show the conversation of the session's
+agent. `agents` are the subagents that run in it, each with `id`, `name`, `title`,
+`startedAt` and, while it needs an answer, `waiting`. Both are left out otherwise.
+See Agent view.
+
+`asleep` is `true` when the daemon has put the session's agent to sleep. That
+is a Claude which has had nothing to do for a while, 30 minutes unless
+`session.sleepAfter` says otherwise. Its process has ended to give its memory
+back, and `status` is `exited`, while `state` and `stateAt` are what they were.
+`session.restart` with `resume` wakes it, which a client does when its user
+looks at the session. A Claude is left alone while something goes on in the
+background or is scheduled, a client shows its terminal or its conversation, a
+text was typed and not sent, a message waits for it, its account has reached a
+limit, it can be used by remote control, or its user has changed something in it
+that it would not know after a restart.
+
 `worktree` is the `path` of the worktree that `cwd` is in, character for
 character as that worktree's entry in its project has it. It is `null` when
 `cwd` is in no worktree of a project. See Projects.
@@ -217,10 +411,11 @@ character as that worktree's entry in its project has it. It is `null` when
 | Method | Params | Result |
 |---|---|---|
 | `session.list` | none | `{ sessions }` |
-| `session.create` | `{ cwd, cols, rows, command?, env?, name? }` | `{ session }` |
+| `session.create` | `{ cwd, cols, rows, command?, task?, env?, name?, account?, claudeStatusLine? }` | `{ session }` |
 | `session.rename` | `{ sessionId, name }` | `{}` |
-| `session.restart` | `{ sessionId, command? }` | `{ session }` |
+| `session.restart` | `{ sessionId, command?, account?, resume? }` | `{ session }` |
 | `session.close` | `{ sessionId }` | `{}` |
+| `session.sleepAfter` | `{ minutes }` | `{}` |
 
 - `session.create` without `command` runs the user's default shell. `cwd` is
   the absolute path of a directory. When there is none the error is
@@ -228,15 +423,39 @@ character as that worktree's entry in its project has it. It is `null` when
   is added to the environment a terminal would have that the daemon's user
   opened at that moment. `cols` and `rows` are the starting size. A new session
   has no size owner.
+- For a direct task, send a non-empty `task` string and set `command` to
+  one name advertised in `hello.taskAgents`. Omit this feature if that field
+  is absent. With `task.options.v1`, the name may be followed by the built-in
+  picker's model, effort and speed option pairs. The daemon adds focused
+  work instructions and passes the prompt as one argument to the interactive
+  CLI. The session's `command` retains the agent name and options. Process arguments, terminal output and the
+  agent's own history may still contain the prompt. A direct task is an
+  ordinary session with no automatic retry, isolated checkout or run record.
+  Restarting launches the agent without resending the prompt.
+- With the `session.answer` capability, a live direct task can ask a question
+  using the same local helper. Session snapshots expose the pending
+  `question` as `{id, message, waiting}`. Send `session.answer` with
+  `{sessionId, decisionId, choice}` for that process. A choice must contain
+  non-whitespace text and fit in 1024 UTF-8 bytes. An identical retry for
+  the latest decision succeeds. Replaced questions and conflicting answers
+  fail. Only the helper reads the reply. Process exit clears the question.
 - `session.restart` runs an exited session's command again, with the same
   directory and environment, or runs `command` in its place from then on. It
   is an `invalid_request` while the process is running. Clients stay attached:
-  their streams go on with a reset and then the new output.
+  their streams go on with a reset and then the new output. With `resume` the
+  agent goes on with the session's `conversation`, with the options it was
+  started with and without its prompt. That is `not_found` when the agent has the
+  conversation no more.
 - `session.close` ends the process if it is still running, ends every channel
   attached to the session, and deletes the session and its output. The process
   loses its terminal, as when a terminal's window is closed, and is killed
   when it is still there 2 seconds later. The answer comes when it is gone, or
   after 8 seconds if the system does not let go of it.
+- `session.sleepAfter` sets how many minutes an agent rests before it is put to
+  sleep, up to a week, and `0` is for never. It holds for all sessions, and is
+  kept. `host.info` returns it as `sleepAfter`.
+- A managed session cannot be restarted. Closing it while it runs returns
+  `in_use`. Use `run.cancel` to stop the run or `task.retry` after a failure.
 
 Every connected client receives session events. There is nothing to subscribe
 to.
@@ -248,10 +467,10 @@ to.
 | `session.closed` | `{ sessionId }` |
 
 `session.updated` carries the whole session and is sent when its name, status,
-size, size owner, worktree, title, activity, state or model changes. A title
-that changes many times a second is reported at most once a second. An event
-can arrive before the response to `session.list`, so a client should apply both
-by session id.
+size, size owner, worktree, title, activity, state, model or subagents change. A
+title that changes many times a second is reported at most once a second. An
+event can arrive before the response to `session.list`, so a client should apply
+both by session id.
 
 ### Reports
 
@@ -263,7 +482,7 @@ not tell. It sends a `POST` to the URL in the environment variable
 { "state": "waiting", "model": "claude-opus-5-6" }
 ```
 
-Either field may be left out and then stays as it was. The state `none` takes
+A field may be left out and then stays as it was. The state `none` takes
 back the state and the model, for a program that ends while its session goes
 on, such as an agent started from a shell. The answer is `204`,
 `400` for a malformed report, or `404` when the URL is not that of a running
@@ -278,9 +497,18 @@ offer. The variable `WORKYD` holds the path of the daemon's executable:
 "$WORKYD" report -state working -model @model
 ```
 
+The daemon has Claude Code report by itself, when Claude is the command of a
+session: which conversation it is in, whether it works, waits or is done, its
+model, in `limited` that a limit ended its turn, and in `settled` that nothing is
+left in the background or scheduled. For that it passes settings
+of its own to that one Claude, with hooks that run `workyd report -hook`. They
+come beside the user's own hooks and change none of the user's files. A Claude
+that is started with `--settings` and a file, with a single word such as `auth`
+or `mcp`, by another program or from a shell does not get them.
+
 `@model` takes the value from the field `model` of the JSON object on standard
-input. Nothing is sent for a field that is not there. For Claude Code, this in
-`settings.json` reports what it does and the model. `PostToolUse` is there to
+input. Nothing is sent for a field that is not there. For a Claude Code that does
+not report by itself, this in `settings.json` does. `PostToolUse` is there to
 go back to `working` once the user has allowed something. The test in front
 leaves sessions outside Worky alone:
 
@@ -459,54 +687,6 @@ which.
 The same file can be spelled in more than one way, so a client compares two
 paths as strings only where this document says they match.
 
-## Other machines
-
-The daemon listens on loopback. To be reached from another machine it also
-listens on network interfaces its user picks, at the same port. This is meant
-for a private network the user already has, such as Tailscale, which finds the
-way between the machines and encrypts what goes over it. There is no relay.
-
-| Method | Params | Result |
-|---|---|---|
-| `network.list` | none | `{ port, interfaces }` |
-| `network.share` | `{ interfaces }` | `{ port, interfaces }` |
-
-```json
-{
-  "port": 7433,
-  "interfaces": [
-    { "id": "tailscale", "name": "Tailscale", "tailscale": true, "addresses": ["100.79.0.5"], "shared": true, "fixed": false, "error": "" },
-    { "id": "Ethernet", "name": "Ethernet", "tailscale": false, "addresses": ["192.168.0.7"], "shared": false, "fixed": false, "error": "" }
-  ]
-}
-```
-
-- `network.list` gives the interfaces that are up and have an address to share.
-  Public addresses are left out and cannot be shared. A private address can
-  still be reached from the internet when a router or a cloud provider forwards
-  to it.
-- `network.share` takes the ids of all interfaces to share. An empty list ends
-  the sharing. The choice is kept over a restart, unless the daemon was started
-  with `-share`.
-- `id` is `tailscale` for Tailscale's interface, whose name depends on the
-  system. Otherwise it is the interface's name, or on macOS, where a VPN's name
-  changes, one that holds its address. Clients take it as it is.
-- `fixed` is true for an interface the daemon was started to listen on with
-  `-addr`. It is `shared` whatever the choice. A daemon started to listen on
-  all of them answers `network.share` with `invalid_request`.
-- A shared interface may be down. It then has no `addresses`, and the daemon
-  listens again a few seconds after it is back.
-- `error` says why the daemon could not listen on a shared interface. It keeps
-  trying.
-- Connections that came in over an interface end a second after it is no longer
-  shared.
-
-A client on the other machine connects to `ws://<address>:<port>/v1/ws` with
-the daemon's token. An IPv6 address goes in brackets. On an interface that is
-not a VPN's, such as Ethernet or Wi-Fi, the token and everything else can be
-read by others on that network, so an app warns before it shares one. The
-machine's own firewall may have to let the port through.
-
 ## Projects
 
 A project is a git repository the daemon has been told about. The daemon
@@ -537,6 +717,12 @@ session is closed. Sessions that run the default shell do not count, and
 neither does a title that only names the program. The title
 goes with the worktree when that is removed.
 
+`foreign` is `true` for a worktree that was made without Worky and that nobody
+has worked in here, and is left out otherwise. A repository can have dozens of
+them from other tools, so a client can set them apart. A worktree stops being
+foreign for good when a session runs in it, when it is given a title, or with
+`worktree.keep`.
+
 | Method | Params | Result |
 |---|---|---|
 | `project.list` | none | `{ projects }` |
@@ -545,6 +731,7 @@ goes with the worktree when that is removed.
 | `project.remove` | `{ projectId }` | `{}` |
 | `worktree.create` | `{ projectId, branch, base?, path? }` | `{ worktree }` |
 | `worktree.rename` | `{ projectId, path, title }` | `{}` |
+| `worktree.keep` | `{ projectId, path }` | `{}` |
 | `worktree.remove` | `{ projectId, path, force? }` | `{}` |
 
 - `project.add` takes any directory inside a repository. Adding a repository
@@ -560,6 +747,8 @@ goes with the worktree when that is removed.
   with `.worktrees` added, then a directory named after the branch.
 - `worktree.rename` sets the worktree's title. Neither its directory nor its
   branch changes. An empty `title` goes back to what the sessions say.
+- `worktree.keep` says that the user works in a `foreign` worktree. It does
+  nothing for another one.
 - `worktree.remove` deletes the worktree's directory and git's record of it.
   The branch stays. It fails with `in_use` while a session's `worktree` is
   this one. Without `force` it fails when the worktree holds changes that are
@@ -601,8 +790,10 @@ already lets it run any command, so limiting paths would protect nothing.
 - `fs.list` gives a directory's entries, sorted by name. An entry is
   `{ name, type, link }`. `type` is `file`, `dir` or `other`. `link` is true
   for a symbolic link or a Windows junction, and `type` is then what it leads
-  to, or `other` when it leads nowhere. `truncated` is true when the
-  directory has more entries than fit in one message.
+  to, or `other` when it leads nowhere. A directory that holds a Git
+  checkout also has `repo: true`, and `branch` when it is on one. Older
+  daemons leave both out. `truncated` is true when the directory has more
+  entries than fit in one message.
 - `fs.list` and `fs.stat` return `path` as the daemon spells it, with
   repeated and trailing separators gone.
 - `fs.stat` follows a link. `mtime` is RFC 3339, UTC.
@@ -699,6 +890,51 @@ relative to `root` and use forward slashes on every system. `line` counts from
 units, which is how a JavaScript string counts.
 
 A search stops when the connection that asked for it closes.
+
+### Finding folders
+
+An optional extension, for adding a project without knowing its path. Its
+methods are among the `capabilities` in `hello`.
+
+| Method | Params | Result |
+|---|---|---|
+| `folder.recent` | `{ also? }` | `{ folders, truncated }` |
+| `folder.find` | `{ find, query }` | `{ folders, truncated }` |
+| `folder.scan` | `{ path }` | `{ folders, truncated }` |
+| `folder.stop` | none | `{}` |
+
+A folder is `{ path, repo, branch, at? }`. `repo` is true for a checkout of Git,
+and `branch` is the one that is checked out, or `""` when there is none or it is
+not known.
+
+- `folder.recent` returns the folders that were worked in, the latest first.
+  Agents remember them: the daemon reads the names of these folders in Claude's
+  `.claude.json` and Codex's `config.toml`, and nothing else of what they keep.
+  `also` has up to 64 paths that the client remembers itself. A folder in a
+  repository counts as the repository, and so does a linked worktree. What is
+  gone, temporary or in a project already is left out. `at` is about when
+  something last happened in the folder.
+- `folder.find` looks for folders by name, in the user's home first and then on
+  the other disks of the machine. Every word of `query` has to be in the name.
+  Case does not count. `find` is a number of the client's own. While the search
+  goes on, `folder.found` events with that number and `folders` say what the best
+  ones are so far. Each takes the place of the one before, and the result that of
+  the last. There are up to 60.
+- `folder.scan` returns the repositories below `path`, up to 200, sorted by path.
+- `folder.stop` ends the search that goes on, if any.
+
+A client has one search at a time. Another `folder.find` or `folder.scan` ends
+the one before, which then returns what it has, and so does the end of the
+connection. A search takes up to 10 seconds, a scan 5, and they go 10 and 5
+levels deep. `truncated` is true when they were ended, ran out of time or found
+more than they return.
+
+None of this leaves the machine. Links and junctions are not followed, and
+drives and mounts of other computers are left out, as are folders a cloud service
+has not fetched yet. Where the `.git` of a folder is a file that points to such a
+place, it is not followed, and `branch` is `""`. Hidden folders, those of the
+system and those of package managers are not gone into, and neither are
+repositories.
 
 ## Git
 
@@ -826,6 +1062,539 @@ out something, after a client changed files or ran a git command, and every 15
 seconds otherwise. So a change made by another program can take that long to be
 reported. A client should watch only what it shows, and end the watch when its
 window is not in use.
+
+## Accounts
+
+An agent can be signed in to several accounts at a time, and every session can
+use another one. A daemon that offers this has the methods below in the
+`capabilities` of `hello`. The agents with accounts are `claude`, which is
+Claude Code, and `codex`.
+
+```json
+{
+  "id": "a_5f0c2b1e9d3a4871",
+  "agent": "claude",
+  "name": "Work",
+  "own": false,
+  "state": "signed_in",
+  "email": "someone@example.com",
+  "organization": "Example",
+  "plan": "max",
+  "signIn": ["claude", "auth", "login"]
+}
+```
+
+`own` is set for the login the agent has outside Worky too. It is always in the
+list, its id is the name of the agent, and it can be neither renamed nor
+removed. `state` is `signed_in`, `signed_out`, or `unknown` until the agent has
+been asked and when it gave no answer. `email`, `organization` and `plan` are
+what the agent says, each `""` when it does not. After a login has ended they
+stay, to tell whose it was.
+
+| Method | Params | Result |
+|---|---|---|
+| `account.list` | `{ check? }` | `{ accounts, defaults, projects }` |
+| `account.add` | `{ agent, name? }` | `{ account }` |
+| `account.rename` | `{ accountId, name }` | `{}` |
+| `account.remove` | `{ accountId, force? }` | `{}` |
+| `account.setDefault` | `{ agent, accountId?, projectId? }` | `{}` |
+| `account.usage` | `{ accountId }` | `{ primary, secondary, at }` |
+| `session.move` | `{ sessionId, account, force? }` | `{ session }` |
+
+- `account.list` answers with what is known. The agents are asked about the
+  accounts they have not been asked about since the daemon started, or about all
+  with `check`. That runs them for a moment each. What they say comes with
+  `account.changed`, which has the same data as this result and is sent to every
+  client after any change.
+- `account.add` makes an account that nobody is signed in to. To sign in, start
+  a session with `signIn` as its `command` and the id as its `account`, and show
+  it: the agent does the rest with its user, in the terminal and the browser.
+  The daemon asks the agent again when that session ends.
+- `account.remove` signs out and forgets the account and its settings. It is
+  `in_use` while a session has it as its `account`. It is `not_empty` when only
+  this account has something that the user may want to keep, such as instructions
+  written for it. The message says where that is, and `force` removes it as well.
+  Defaults that name the account are dropped.
+- `account.setDefault` says which account a session gets that names none, in one
+  project or, without `projectId`, everywhere. Without `accountId` the default
+  is dropped. `defaults` has the ones for everywhere, by agent, and `projects`
+  has those of projects, by the project's id and then by agent.
+
+- `account.usage` tells how much of its limits an account has used. `primary` is
+  the one for some hours and `secondary` the one for the week, each `null` when it
+  is not known, with `usedPercent` and, where known, `windowDurationMins` and
+  `resetsAt`, a Unix time in seconds. `at` is when that was so, or `null` when
+  nothing is known. Codex is asked at that moment, and asks its provider. Claude
+  is not: it says so while it works in a session that was created with
+  `claudeStatusLine`. What it said last can be old, so show `at`, and nothing for
+  a window whose `resetsAt` has passed.
+- `session.move` has a session go on with its conversation in another account.
+  The daemon ends the Claude in it, the same way as `session.close` does, and
+  starts one that resumes the conversation with the options of the one before.
+  The session keeps its id, its name and its clients. Before the first message
+  there is nothing to resume, and Claude starts anew. Claude may ask in the
+  terminal whether to go on with the other account.
+
+  Without `force` it is `busy` while the agent works or waits for an answer, and
+  a `conflict` when text was typed and not sent, which would be lost. The daemon
+  tells that from the keys, so it can be mistaken.
+
+  It is an `invalid_request` when the conversation is not known, when nobody is
+  signed in to the account, when a prompt on the command line cannot be told from
+  the value of an option, and for Codex, which goes on with a conversation only
+  in the account that began it. It is `not_found` when the conversation is not
+  saved. In all these cases the Claude there is goes on.
+
+The account of a session is the one in `account` of `session.create`, else the
+default of the project that `cwd` is in, else the default for everywhere, else
+the agent's own login. An id that is not an account of the agent is an
+`invalid_request`, and `not_found` when there is no such account. The session
+keeps its account when it is restarted, also when a default has changed since.
+`session.restart` takes another one in `account`. A session whose account is
+gone does not start again without that: it never falls back to another login.
+Workers of a run get the default of their project.
+
+A program that is no agent, such as a shell, is given the defaults of both
+agents, so that an agent started by hand uses them too. Its session has no
+`account` unless one was named. When `session.restart` runs another program in
+`command`, the account is chosen anew.
+
+What the daemon does for this is run the agent with a directory of its own for
+the account, in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Only the login and the
+agent's own records are separate. Conversations, skills, commands and the like
+are links to the user's own directory, and one that is made in the account is
+there as well. Settings are copies, with what they hold for MCP servers. They
+follow the user's own except for what was changed in the account, and leave out
+what says how to sign in. The daemon does not look at the agents' logins.
+
+Variables that would win over the account's login, such as `ANTHROPIC_API_KEY`,
+are not passed on to an agent, or to any program whose session names an account.
+In a shell without one they stay, and win.
+
+## Teams
+
+A team is a list of things to do that several people share. The daemon of one
+member, the **host**, keeps the list. The daemons of the others connect to it
+and have a copy. An app only ever talks to its own daemon. A daemon that offers
+this has the methods below in the `capabilities` of `hello`.
+
+```json
+{
+  "id": "t_K4QF7ZP2M9XW3R5T",
+  "name": "app",
+  "repo": "github.com/owner/app",
+  "projectId": "p_1",
+  "host": false,
+  "status": "open",
+  "me": "0Yk…",
+  "online": ["0Yk…", "x9A…"],
+  "pending": [],
+  "epoch": 5120934417702143,
+  "rev": 42,
+  "size": 18022,
+  "limit": 786432
+}
+```
+
+`host` says that this daemon keeps the list. `status` is `open` while the list
+can be changed, `connecting` at first, `offline` while the host does not answer,
+`removed` when it does not know this device any more, and `damaged` when this
+daemon cannot read the list it keeps. `hostSeenAt` is there once a connection to
+the host was lost, and says when that was last. `projectId` is found by the address of
+the `origin` remote, and is `""` when no project has it. A member's id is the
+fingerprint of its daemon's key.
+
+| Method | Params | Result |
+|---|---|---|
+| `team.list` | `{ check? }` | `{ teams }`. With `check`, hosts that did not answer are tried again now |
+| `team.get` | `{ teamId, epoch, since }` | a delta |
+| `team.create` | `{ name, projectId?, as? }` | `{ team }` |
+| `team.invite` | `{ teamId, renew? }` | `{ link, expiresAt }` |
+| `team.join` | `{ link, as?, force? }` | `{ team }` |
+| `team.leave` | `{ teamId }` | `{}`. When the host leaves, the team ends |
+| `team.removeMember` | `{ teamId, memberId }` | `{}` |
+| `team.link` | `{ teamId, projectId }` | `{}` |
+| `team.do` | `{ teamId, command }` | `{ queued }` |
+| `team.discard` | `{ teamId, commandId }` | `{}` |
+| `team.host` | `{ teamId }` | `{ team }` |
+
+The events are `team.changed` with `{ team }` and `team.removed` with
+`{ teamId }`. Neither carries the list. A client that shows it calls `team.get`
+when `epoch` or `rev` differ from what it has.
+
+### The list
+
+A delta takes a list from one revision to another:
+
+```json
+{ "epoch": 5120934417702143, "rev": 43, "reset": false, "items": [], "removed": [], "members": [], "left": [] }
+```
+
+`items` and `members` are whole and replace what has the same id. `removed` and
+`left` are ids. With `reset` the delta is the whole list. That is the answer to
+another `epoch`, to a revision that is too old, and to `0`.
+
+`team.do` takes `{ id, kind, … }`. The client makes the `id`, of 8 to 64 letters,
+digits, `-` and `_`. Sending a command again under the same id is safe, and is
+what to do when an answer was lost.
+
+| `kind` | Takes | |
+|---|---|---|
+| `add` | `title`, `body?` | The item gets the id of the command |
+| `edit` | `itemId`, `title`, `body?`, `expect` | `conflict` unless `expect` is the item's `textRev` |
+| `claim` | `itemId`, `branch?`, `force?` | `conflict` when another member has it. The first to arrive gets it |
+| `release` | `itemId` | |
+| `done` | `itemId`, `force?` | |
+| `reopen` | `itemId` | |
+| `note` | `itemId`, `text` | |
+| `remove` | `itemId`, `force?` | |
+
+While the host is away, `add`, `note`, `done` and `release` without `force` are
+kept in `pending`, on disk, and handed in when it is back, in their order. The
+others need the host and answer `unavailable`. One that the host then refuses
+stays in `pending` with an `error` until `team.discard`.
+
+A list holds 500 items that are not done, the last 100 that are, 20 notes for
+each, 32 members and 768 KiB in all. What was done longest ago makes way. A
+member that sends more than 64 commands at once has them carried out at five a
+second.
+
+### Joining, and another host
+
+An invitation is good for 7 days or until `renew`, for as many as use it.
+Removing a member ends it. The link names the host's key and the ways to reach
+it, so it leads to that computer and no other.
+
+When a host does not come back, `team.host` has a member keep the list from its
+copy. The others then `team.join` with a link from the new host. They are known
+by their keys, and what they have in `pending` is handed in there. The old host
+joins the same way, with `force`, and its own list is put aside. No daemon takes
+over by itself: two hosts would be two lists.
+
+### Between the daemons
+
+What the daemons say to each other is not part of this protocol. They use TLS
+1.3 with a key for each daemon, on the port that [devices](#devices) use as well.
+A way to a host is written as `tcp://address:port`. A daemon ignores the
+kinds it does not know. A relay can become another kind: it would pass on the
+encrypted bytes and could neither read a list nor pass for a host.
+
+## Devices
+
+A device is another computer of the same user. The app talks to its own daemon
+only, and that one connects to the daemons of the others. A daemon that offers
+this has the methods below in the `capabilities` of `hello`, but only for a client
+on its own machine. To any other they answer `permission_denied`: a device that
+was let in can neither let in others nor get to the ones this daemon knows.
+
+There are two lists. `known` has the devices this daemon connects to. `allowed`
+has those that may connect to it, and then have everything the token gives.
+
+```json
+{
+  "known": [
+    { "id": "0Yk…", "name": "Studio", "os": "windows", "addedAt": "2030-01-01T09:00:00Z", "seenAt": "2030-01-02T09:00:00Z", "connected": true }
+  ],
+  "allowed": [],
+  "linkUntil": ""
+}
+```
+
+`id` is the fingerprint of the key of the device's daemon. `connected` says that
+there is a connection at the moment, and `seenAt` about when there last was one.
+`os` is missing when the device has not said it. `linkUntil` is when the link that
+is good at the moment ends, or `""`.
+
+| Method | Params | Result |
+|---|---|---|
+| `device.list` | none | both lists |
+| `device.link` | none | `{ link, expiresAt, qr }` |
+| `device.unlink` | `{ link }` | `{}` |
+| `device.connect` | `{ link }` | `{ device }` |
+| `device.rename` | `{ deviceId, side, name }` | `{}` |
+| `device.remove` | `{ deviceId, side }` | `{}` |
+
+- `device.link` makes a link that lets one device in, once, within ten minutes.
+  The one before ends with it. `expiresAt` is what `linkUntil` says for as long as
+  this link is the good one. `qr` is the link as a QR code: a text for each row,
+  with `1` for a dark module and `0` for a light one. It needs a margin of four
+  light modules. A link has at most 300 characters.
+- `device.unlink` ends that link, and no other.
+- `device.connect` uses a link of another device, which is on the list `known`
+  from then on. Using the link of one that is there already lets this one in
+  again, and says where that device is now.
+- `side` is `known` or `allowed`. A name is for this machine only.
+- `device.remove` ends the connections with the device at once. On the side
+  `allowed` it also ends the link that is open.
+
+| Event | Data |
+|---|---|
+| `device.changed` | both lists, as in `device.list` |
+| `device.joined` | `{ device }`, when a device has used the link. It comes before the `device.changed` in which the link is gone |
+
+What went wrong with a link or a device can be told by the code of the error:
+
+| Code | Meaning |
+|---|---|
+| `invalid_request` | It is no link to a device, or the link of this very one |
+| `permission_denied` | The link was used, or has ended, or the device does not let this one in any more. The `message` says which |
+| `unavailable` | The device does not answer, or another one does at its address |
+| `unsupported_protocol` | The workyd of the device is too old, or the link is from a newer Worky |
+
+### The connection to a device
+
+`GET /v1/devices/<id>/ws` is a WebSocket to a device on the list `known`. It
+takes clients on the daemon's own machine, and checks the origin as `/v1/ws` does.
+The client begins with `hello`, with the token of **its own** daemon. When that is
+right, the daemon connects to the device, and passes on every message as it is,
+both ways, from the `hello` on, without the token. So everything in this document
+goes for the other machine then, and terminal output arrives as the same bytes.
+A client that does not read makes the device wait. Nothing is stored in between.
+
+When the device cannot be reached, the answer to `hello` is one of the errors
+above, and the connection ends. A client tries again after `unavailable`. The
+others do not change by themselves. A connection that is lost later ends with
+the close code `1001`.
+
+## Agent view
+
+An app can draw what an agent does itself, answer what it asks and send it
+messages. The agent still runs as its own program in the session's terminal, and
+the terminal shows everything that this does not. A daemon that offers it has the
+methods below in the `capabilities` of `hello`.
+
+Nothing here is about one agent. A session has `readable` when the daemon
+understands its agent and knows the conversation, which can take a moment after
+the start and does not happen while the agent asks whether to trust a folder.
+Without it a client shows the terminal. `status.can` says what works in a session.
+A client offers nothing else, and is refused with `invalid_request` when it asks.
+Methods that no agent of the daemon has are missing in `capabilities`.
+
+Codex is understood from version 0.180.0 on. The daemon then starts it in two
+parts: a server, `codex app-server`, and the terminal that shows it. When the
+server does not start, lacks something or gets options that it does not take, Codex
+runs as one program and the session has its terminal only. `readable` goes away when
+Codex ends, since its server has the conversation.
+
+Claude Code is understood from version 2.1.340 on. It is not when it cannot call the
+daemon by itself: with `allowedHttpHookUrls` or a sandbox in its settings, or with a
+proxy that `NO_PROXY` does not keep the daemon's address from.
+
+| Method | Params | Result |
+|---|---|---|
+| `agent.subscribe` | none | `{}` |
+| `agent.open` | `{ sessionId, agentId?, limit? }` | `{ view, status?, steps, tasks?, before?, files? }` |
+| `agent.more` | `{ view, before, limit? }` | `{ steps, before? }` |
+| `agent.close` | `{ view }` | `{}` |
+| `agent.read` | `{ sessionId, ref }` | `{ text, next? }` |
+| `agent.follow` | `{ view, id }` | output |
+| `agent.unfollow` | `{ view, id }` | `{}` |
+| `agent.answer` | `{ sessionId, askId, choice?, text?, answers? }` | `{}` |
+| `agent.handBack` | `{ sessionId, askId? }` | `{}` |
+| `agent.send` | `{ sessionId, id, text, files?, now?, clear? }` | `{ queued }` |
+| `agent.takeBack` | `{ sessionId, id }` | `{ text, files }` |
+| `agent.interrupt` | `{ sessionId, turn }` | `{}` |
+| `agent.setMode` | `{ sessionId, mode }` | `{}` |
+| `agent.setModel` | `{ sessionId, model, effort? }` | `{}` |
+| `agent.commands` | `{ sessionId }` | `{ commands }` |
+
+| Event | Data |
+|---|---|
+| `agent.changed` | `{ view, reset?, status?, steps?, append?, tasks?, gone?, before? }` |
+| `agent.output` | output |
+
+See [TypeScript](src/agent.ts) and
+[Go](../../daemon/internal/protocol/agent.go) for the complete shapes. New values
+can come within this version for the `kind` of a step and of an ask, the `type`
+of a tool and of a task, `doing` and `can`. A client shows a step or a tool that
+it does not know by its title, its texts and its `what`, and an ask as one that
+only the terminal can answer.
+
+### Following a conversation
+
+`agent.open` gives the last steps of a conversation, and `agent.changed` what
+becomes of them. Only the connection that asked receives it, never before the
+response, and at most ten times a second for a view. A view ends with
+`agent.close`, with the connection and with the session. A connection has at most
+16. The daemon reads nothing for a conversation without a view, so a client closes
+the ones it does not show.
+
+```json
+{ "event": "agent.changed", "data": {
+  "view": 3,
+  "steps": [
+    { "id": "toolu_01A", "pos": 8120.5, "kind": "tool", "state": "done", "at": "2026-12-30T15:41:05Z", "ms": 300,
+      "tool": { "name": "Bash", "type": "command", "what": "git log --oneline -3", "exitCode": 0,
+        "input": { "text": "git log --oneline -3", "lines": 1 },
+        "output": { "text": "8e1f0c2 …", "lines": 3 } } }
+  ],
+  "append": [{ "id": "m_5b2a", "text": "Two places call it.\n" }]
+} }
+```
+
+- Steps are shown by their `pos`. In an event a step is new, or takes the place of
+  the one with the same `id`, and so do tasks. `append` comes after `steps` and
+  adds to the `text` of a step. Text that is being written comes in pieces of
+  whole lines, or smaller ones where the agent gives them.
+- `gone` has ids of steps and tasks that are no more. With `reset` the event is
+  everything, as from `agent.open`: the agent began or went back to another
+  conversation. After a lost connection a client opens the view again.
+- `limit` is 60 steps when it is left out and at most 200. There are fewer when
+  they would make a message of more than 256 KiB. `before` leads to older steps, also
+  to those from before the conversation was compacted. It is opaque.
+- A text has the start of what there is: the first 16 KiB, for what the agent
+  says 64 KiB, for `input` and `output` 4 KiB, and for `patch` 32 KiB. While it is
+  being written it stops there, and is whole again once the step is done.
+  `lines` counts all of it. `more` is there
+  when something was cut, and `agent.read` gives the whole in parts of up to
+  256 KiB: call it with `more` and then with each `next`. It is `not_found` when
+  the conversation is gone.
+- When one step changes several files, each part of its `patch` begins with the lines
+  `---` and `+++` that name the file, and there is no `path`.
+- A step with `quiet` is there for a client that shows everything, such as a hook
+  that had nothing to say.
+- `thinking` often has no text, since agents keep it to themselves. `ms` is there.
+
+With `agentId`, the id of a task of the type `agent`, the view is of that
+subagent's own conversation and has steps alone.
+
+`tasks` are the subagents and the commands in the background: those that run and
+the last 20 that ended. `agents` in a session has the subagents that run, for
+clients that show no conversation. It changes when one starts, ends, asks or has
+its answer, and comes with `session.updated`. `name` is made of the subagent's
+kind and the first four characters of its id, or more of them where two would be
+the same, and stays as it is.
+
+`agent.follow` gives the output of a command: of a step while it runs, or of a task
+of the type `command`, also when that has ended. The result has the last 4 KiB, and
+`more` for `agent.read` to give all of it. `agent.output` has what comes after. With
+`skipped` something in front was left out, because there was too much of it. A step
+says nothing until the daemon has found where its output goes, and nothing at all
+when two commands began at the same moment and cannot be told apart. When it is
+done, it has its output itself.
+
+### Questions
+
+`status.asks` is what the agent and its subagents wait for, the oldest first.
+Several can be open at a time, and be answered in any order.
+
+```json
+{ "id": "q_91c2", "kind": "permission", "at": "2026-12-30T15:42:10Z", "here": true, "stepId": "toolu_01B",
+  "tool": { "name": "Bash", "type": "command", "what": "pnpm test auth", "input": { "text": "pnpm test auth", "lines": 1 } },
+  "choices": [
+    { "id": "1", "decision": "allow" },
+    { "id": "2", "decision": "allow", "rule": "pnpm test *", "scope": "project" },
+    { "id": "3", "decision": "deny", "reply": true }
+  ] }
+```
+
+- `agent.answer` names the ask. The daemon ties the id to the one request that the
+  agent's program made, so an answer cannot reach another. It is a `conflict` when
+  the ask is not open any more, for example because it was answered in the
+  terminal. The same answer again succeeds. Neither the daemon nor a client answers
+  by itself.
+- A `permission` and a `plan` take the `id` of a choice, and a `text` when the
+  choice has `reply`. A `question` takes `answers` for all of `questions`, each with
+  the ids of the chosen options, or a `text` where `other` is set.
+- An ask without `here` can only be answered in the terminal.
+- A `trust` comes before the agent's program starts, in a directory that its user has
+  not decided about, which is the `text`. It takes the `id` of a choice. The one with a
+  `rule` has the agent remember that the directory is trusted. The other one with `allow`
+  starts the agent without that, so that it leaves out what the directory brings along
+  to run. With `deny` the program does not start, and the session ends. Until there is an
+  answer the session is `running`, `readable` and `waiting`, `status.can` is empty, and
+  the terminal shows the same question and takes an answer too. Only Codex has this.
+  Claude Code asks in the terminal by itself.
+- With `optional` the agent goes on without an answer, and messages can be sent
+  meanwhile.
+- With some agents, an ask that was answered here can stay open in the terminal. An
+  answer there has no effect then.
+- An ask can appear while its user types. A client takes no key for an answer that
+  was pressed for something else, such as the Enter of a message.
+
+An agent's program can wait for the answer from here before it shows anything in
+the terminal. So the daemon keeps asks open only while a client is connected that
+can answer: one that has called `agent.subscribe`. When the last of them is gone it
+leaves the asks to the terminal, and they lose `here`. `agent.handBack` does so for
+one ask, or all of a session. A client calls it when its user goes to the terminal.
+Codex asks in both places at the same time, so there nothing is handed back and `here`
+stays.
+
+### Messages
+
+`agent.send` sends a message as if it was typed in the terminal. The client makes
+the `id`, of 8 to 64 letters, digits, `-` and `_`. Sending a message again under the
+same id is safe, and is what to do when an answer was lost. The messages of a client
+to a session keep their order. `text` is at most 64 KiB.
+
+- While the agent works, the message waits in `status.queue` until the turn is
+  over, and `agent.takeBack` takes it out again. With `now` the agent gets it at once and
+  reads it at its next step. It is then `fixed`, like one that was typed in the
+  terminal: `agent.takeBack` answers `conflict`. It stays in the queue until it is in
+  the conversation. If the turn ends before that, `now` goes on with the turn that
+  begins with it, also while the agent has said nothing yet.
+- It is `busy` while the agent waits for an answer, or the terminal shows something
+  else that takes keys, such as a menu. A subagent that waits for one does not hold a
+  message up. It is a `conflict` while text is in the terminal that was not sent,
+  since it would become part of the message. `clear` throws that text away.
+  `status.draft` tells of it from the keys that were typed, so it can be mistaken.
+- `files` are paths on the daemon's machine. A picture is shown to the agent. To
+  send one from elsewhere, write it with `fs.save` into the directory `files` from
+  `agent.open` first.
+- A message can start with a command, such as `/compact`. `agent.commands` lists
+  them. After one with `terminal`, a client shows the terminal.
+
+`agent.interrupt` ends the turn in `status.now`. The messages that wait follow then.
+It is a `conflict` when that turn is over, and `busy` while the terminal waits for an
+answer. Nothing ends one subagent or one command alone: the user tells the agent to,
+by the `name` or the title of the task. A message waits for a turn and not for tasks.
+
+`agent.setMode` takes one of `status.modes`, and `agent.setModel` a name that the
+agent's program knows. The status says when it has happened. An agent may keep a
+model for its next sessions as well. Codex can do both from here, and keeps neither.
+With Claude Code they are done in the terminal, so `can` has neither.
+
+## Optional desktop methods
+
+The v1 hello result may contain a `capabilities` array of method names. Missing
+names mean the client must fall back to the original v1 behavior or indicate
+that the feature needs a newer host. The following calls use the existing
+authenticated connection and paths on that host.
+
+| Method | Input | Result |
+| --- | --- | --- |
+| `host.info` | Empty object | `programs` maps detected CLI names to paths. `shell` is the default shell. Optional `claudeStatusLine` gives the local command for session-only Claude usage. `sleepAfter` is what `session.sleepAfter` sets. Optional `models` lists by CLI name what it can use, each with an optional default `effort`. Optional `defaults` gives by CLI name the `model` and `effort` that the user's own settings name, and `efforts` by model where the CLI keeps one for each. Discovery does not run the programs. |
+| `project.inspect` | `path` | `root`, `worktree`, nullable `branch` and worktree `count`. Does not register the project. |
+| `project.init` | `path`, `branch`, `existing` | Registered project. An existing folder requires an explicit opt-in. |
+| `project.clone` | `source`, `path` | Registered project in a new folder. HTTPS, SSH or an absolute local path. Git on the host handles credentials. |
+| `git.remote` | `path`, optional `remote` | Local branch, head, available remotes, resolved fetch/push addresses, target, tracking state, counts and up to four commit subjects in each direction. For a branch the remote does not have, `ahead` counts the commits it lacks. |
+| `git.remoteAdd` | `path`, `remote`, `address` | Empty object. Adds one new remote to local Git configuration. |
+| `git.sync` | `path`, `remote`, `action`, `address`, `branch`, `target`, `head` | `changed` after a fast-forward and `trackingFailed` when a first push succeeded but upstream setup failed. |
+| `usage.codex` | Empty object | Optional `primary` and `secondary` windows with `usedPercent`, optional `windowDurationMins` and `resetsAt`. No detailed account payload. |
+| `usage.agy` | Empty object | The same for Antigravity CLI, for Google's own models. Takes a few seconds. |
+| `fs.save` | `path`, `upload`, `offset`, `size`, `data`, optional `expect` and `exclusive` | Bytes accepted so far as `size`. Only the final response includes a nonempty file `version`. |
+
+When `host.info` returns a `claudeStatusLine` command, the desktop client can
+opt a new Claude launch into that integration by passing `claudeStatusLine: true`
+in `session.create`. The host gives the CLI a temporary settings file,
+removes the file at exit and reports the original command to clients.
+Wrappers and commands that already supply `--settings` cannot use the flag.
+
+The `git.remote` preview reads local state. An empty address means that
+operation cannot be used, for example when a push has multiple destinations.
+`git.sync` accepts `fetch`, `pull` and `push`. Pass the branch, target, commit
+and the relevant address from the preview. The service verifies them before
+execution. Pull requires a clean worktree and uses fast-forward only. Push
+sends the reviewed commit to the matching branch without force or tag expansion.
+Do not retry automatically if a connection drops during a write.
+
+For `fs.save` a connection sends successive base64 chunks with the same upload
+ID, path, total byte size and write conditions. Offsets start at zero. A chunk
+is at most 512 KiB. The server accepts up to 8 MiB per upload and 16 MiB in
+pending buffers per connection. Only the final chunk attempts a write and it
+checks the original version or exclusive-create requirement at that time.
+Disconnects discard incomplete uploads. An upload idle for more than two
+minutes expires. Small or empty files should use `fs.write`.
 
 ## Open questions
 

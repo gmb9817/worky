@@ -11,6 +11,7 @@ import (
 	"github.com/sirin-interact/worky/daemon/internal/project"
 	"github.com/sirin-interact/worky/daemon/internal/protocol"
 	"github.com/sirin-interact/worky/daemon/internal/search"
+	"github.com/sirin-interact/worky/daemon/internal/session"
 	"github.com/sirin-interact/worky/daemon/internal/watch"
 )
 
@@ -37,6 +38,9 @@ func (c *conn) start(id uint64, method string, run work) {
 		case <-c.ctx.Done():
 			c.waiting.Add(-1)
 			return
+		}
+		if c.ctx.Err() != nil {
+			return // nobody waits for it, and who asked may not ask any more
 		}
 		result, then, perr := guarded(method, run)
 		// The slot is kept until the response is on the wire, so a client
@@ -89,12 +93,48 @@ func do[P any](req protocol.Request, fn func(P) *protocol.Error) work {
 // one that dispatch answers in order.
 func (c *conn) background(req protocol.Request) work {
 	projects, sessions := c.srv.Projects, c.srv.Sessions
+	if runs := c.srv.Runs; runs != nil {
+		switch req.Method {
+		case protocol.MethodRunGet, protocol.MethodRunList, protocol.MethodRunEvents, protocol.MethodCommandGet, protocol.MethodAttemptGet:
+			return answer(req, func(q protocol.RunQuery) (any, *protocol.Error) { return runs.Query(req.Method, q) })
+		case protocol.MethodRunCreate, protocol.MethodRunExtend, protocol.MethodRunStart, protocol.MethodRunCancel, protocol.MethodRunRelease,
+			protocol.MethodTaskRetry, protocol.MethodDecisionResolve, protocol.MethodAttemptReport, protocol.MethodAttemptAsk, protocol.MethodAttemptResolveUnknown:
+			return answer(req, func(p protocol.RunCommand) (protocol.RunReceipt, *protocol.Error) {
+				return runs.Command(req.Method, c.clientID, p)
+			})
+		}
+	}
+
+	if work := c.accountWork(req); work != nil {
+		return work
+	}
+	if work := c.teamWork(req); work != nil {
+		return work
+	}
+	if work := c.deviceWork(req); work != nil {
+		return work
+	}
+	if work := c.folderWork(req); work != nil {
+		return work
+	}
+	if work := c.agentWork(req); work != nil {
+		return work
+	}
 
 	switch req.Method {
 	case protocol.MethodDaemonStop:
 		return func() (any, func(), *protocol.Error) {
 			slog.Info("a client stops the daemon", "remote", c.remote)
-			return empty{}, c.srv.Stop, nil
+			stop := c.srv.Stop
+			if stop != nil {
+				// The daemon stops once the answer is out. A client that is
+				// gone before it has the answer asked all the same.
+				go func() {
+					<-c.ctx.Done()
+					stop()
+				}()
+			}
+			return empty{}, stop, nil
 		}
 
 	case protocol.MethodSessionClose:
@@ -102,13 +142,34 @@ func (c *conn) background(req protocol.Request) work {
 		// worktree, for what it did last.
 		return c.touches(do(req, func(p protocol.SessionIDParams) *protocol.Error { return sessions.Close(p.SessionID) }))
 
-	case protocol.MethodNetworkList:
-		return answer(req, func(empty) (protocol.NetworkResult, *protocol.Error) { return c.srv.Sharer.Status() })
-	case protocol.MethodNetworkShare:
-		return answer(req, func(p protocol.NetworkShareParams) (protocol.NetworkResult, *protocol.Error) {
-			return c.srv.Sharer.Set(p.Interfaces)
+	case protocol.MethodHostInfo:
+		return answer(req, func(empty) (protocol.HostInfo, *protocol.Error) { return sessions.HostInfo(), nil })
+	case protocol.MethodUsageCodex:
+		return answer(req, func(empty) (protocol.RateLimits, *protocol.Error) { return session.ReadCodex(c.ctx) })
+	case protocol.MethodUsageAgy:
+		return answer(req, func(empty) (protocol.RateLimits, *protocol.Error) { return session.ReadAgy(c.ctx) })
+	case protocol.MethodGitRemote:
+		return answer(req, project.Remote)
+	case protocol.MethodGitRemoteAdd:
+		return c.touches(do(req, project.AddRemote))
+	case protocol.MethodGitSync:
+		return c.touches(answer(req, func(p protocol.GitSyncParams) (protocol.GitSyncResult, *protocol.Error) {
+			return project.Sync(c.ctx, p)
+		}))
+	case protocol.MethodProjectInspect:
+		return answer(req, func(p protocol.ProjectAddParams) (protocol.Repository, *protocol.Error) {
+			return project.Inspect(p.Path)
 		})
-
+	case protocol.MethodProjectInit:
+		return answer(req, func(p protocol.ProjectInitParams) (protocol.ProjectResult, *protocol.Error) {
+			item, perr := projects.Init(p)
+			return protocol.ProjectResult{Project: item}, perr
+		})
+	case protocol.MethodProjectClone:
+		return answer(req, func(p protocol.ProjectCloneParams) (protocol.ProjectResult, *protocol.Error) {
+			item, perr := projects.Clone(c.ctx, p)
+			return protocol.ProjectResult{Project: item}, perr
+		})
 	case protocol.MethodProjectList:
 		return answer(req, func(empty) (protocol.ProjectListResult, *protocol.Error) {
 			return protocol.ProjectListResult{Projects: projects.List()}, nil
@@ -124,7 +185,7 @@ func (c *conn) background(req protocol.Request) work {
 		})
 	case protocol.MethodProjectRemove:
 		return do(req, func(p protocol.ProjectIDParams) *protocol.Error {
-			return projects.Remove(p.ProjectID)
+			return c.guardRemoval(p.ProjectID, "", func() *protocol.Error { return projects.Remove(p.ProjectID) })
 		})
 
 	case protocol.MethodWorktreeCreate:
@@ -136,6 +197,8 @@ func (c *conn) background(req protocol.Request) work {
 		return do(req, func(p protocol.WorktreeRenameParams) *protocol.Error {
 			return projects.RenameWorktree(p.ProjectID, p.Path, p.Title)
 		})
+	case protocol.MethodWorktreeKeep:
+		return do(req, func(p protocol.WorktreeKeepParams) *protocol.Error { return projects.KeepWorktree(p.ProjectID, p.Path) })
 	case protocol.MethodWorktreeRemove:
 		return do(req, func(p protocol.WorktreeRemoveParams) *protocol.Error {
 			worktree, perr := projects.FindWorktree(p.ProjectID, p.Path)
@@ -149,7 +212,7 @@ func (c *conn) background(req protocol.Request) work {
 			if sessions.InWorktree(worktree.Path, func(cwd string) bool { return project.Within(worktree.Path, cwd) }) {
 				return protocol.Errorf(protocol.ErrInUse, "close the sessions in %q first", worktree.Path)
 			}
-			return projects.RemoveWorktree(p)
+			return c.guardRemoval(p.ProjectID, worktree.Path, func() *protocol.Error { return projects.RemoveWorktree(p) })
 		})
 
 	case protocol.MethodFsRoots:
@@ -166,14 +229,20 @@ func (c *conn) background(req protocol.Request) work {
 		})
 	case protocol.MethodFsRead:
 		return answer(req, files.Read)
+	case protocol.MethodFsSave:
+		return c.touches(answer(req, c.uploads.Save))
 	case protocol.MethodFsWrite:
 		return c.touches(answer(req, files.Write))
 	case protocol.MethodFsMkdir:
 		return do(req, func(p protocol.FsPathParams) *protocol.Error { return files.Mkdir(p.Path) })
 	case protocol.MethodFsRename:
-		return c.touches(do(req, func(p protocol.FsRenameParams) *protocol.Error { return files.Rename(p.From, p.To) }))
+		return c.touches(do(req, func(p protocol.FsRenameParams) *protocol.Error {
+			return c.guardRemoval("", p.From, func() *protocol.Error { return files.Rename(p.From, p.To) })
+		}))
 	case protocol.MethodFsRemove:
-		return c.touches(do(req, func(p protocol.FsRemoveParams) *protocol.Error { return files.Remove(p.Path, p.Recursive) }))
+		return c.touches(do(req, func(p protocol.FsRemoveParams) *protocol.Error {
+			return c.guardRemoval("", p.Path, func() *protocol.Error { return files.Remove(p.Path, p.Recursive) })
+		}))
 
 	case protocol.MethodFsSearch:
 		// A search ends with the connection that asked for it.

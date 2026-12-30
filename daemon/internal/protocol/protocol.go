@@ -81,6 +81,8 @@ const (
 	ErrGitFailed           ErrorCode = "git_failed"
 	ErrInUse               ErrorCode = "in_use"
 	ErrBusy                ErrorCode = "busy"
+	ErrUnavailable         ErrorCode = "unavailable"
+	ErrLimit               ErrorCode = "limit_reached"
 	ErrInternal            ErrorCode = "internal"
 )
 
@@ -111,14 +113,15 @@ const (
 	MethodDaemonStop     = "daemon.stop"
 	MethodSessionList    = "session.list"
 	MethodSessionCreate  = "session.create"
+	MethodSessionAnswer  = "session.answer"
+	TaskOptionsV1        = "task.options.v1"
 	MethodSessionRename  = "session.rename"
 	MethodSessionRestart = "session.restart"
 	MethodSessionClose   = "session.close"
+	MethodSessionSleep   = "session.sleepAfter"
 	MethodTerminalAttach = "terminal.attach"
 	MethodTerminalDetach = "terminal.detach"
 	MethodTerminalResize = "terminal.resize"
-	MethodNetworkList    = "network.list"
-	MethodNetworkShare   = "network.share"
 	MethodProjectList    = "project.list"
 	MethodProjectAdd     = "project.add"
 	MethodProjectRename  = "project.rename"
@@ -187,17 +190,20 @@ const (
 
 // Session is one process running in a PTY.
 type Session struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	Cwd       string        `json:"cwd"`
-	Command   []string      `json:"command"`
-	Status    SessionStatus `json:"status"`
-	ExitCode  *int          `json:"exitCode"`
-	Cols      int           `json:"cols"`
-	Rows      int           `json:"rows"`
-	SizeOwner *string       `json:"sizeOwner"`
-	Worktree  *string       `json:"worktree"`
-	CreatedAt string        `json:"createdAt"`
+	// Question is present only for a live direct task. It is not a terminal prompt.
+	Question  *SessionQuestion `json:"question,omitempty"`
+	Managed   *ManagedSession  `json:"managed,omitempty"`
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Cwd       string           `json:"cwd"`
+	Command   []string         `json:"command"`
+	Status    SessionStatus    `json:"status"`
+	ExitCode  *int             `json:"exitCode"`
+	Cols      int              `json:"cols"`
+	Rows      int              `json:"rows"`
+	SizeOwner *string          `json:"sizeOwner"`
+	Worktree  *string          `json:"worktree"`
+	CreatedAt string           `json:"createdAt"`
 	// Title is the window title the program last set, or "".
 	Title    string   `json:"title"`
 	Activity Activity `json:"activity"`
@@ -209,13 +215,34 @@ type Session struct {
 	StateAt *string `json:"stateAt"`
 	// Model is the model the program says it uses, or "".
 	Model string `json:"model"`
+	// Account is the account that the session's agent runs with, or "" when
+	// its program is no agent that has them.
+	Account string `json:"account,omitempty"`
+	// Conversation is the ID of the conversation the session's agent is in, or
+	// "" when it has not said or cannot go on with one.
+	Conversation string `json:"conversation,omitempty"`
+	// Limited is set when the agent's last turn ended because its account had
+	// reached a limit.
+	Limited bool `json:"limited,omitempty"`
+	// Readable says that agent.open can show the conversation of the agent.
+	Readable bool `json:"readable,omitempty"`
+	// Agents are the subagents that run now.
+	Agents []SessionAgent `json:"agents,omitempty"`
+	// Asleep is set when the daemon ended the agent because it had nothing to
+	// do. Its session is exited, and goes on with session.restart and resume.
+	Asleep bool `json:"asleep,omitempty"`
 }
 
 // Report is the body of POST /v1/report/<key>, by which a session's program
 // says something about itself. What is left out stays as it was.
 type Report struct {
-	State *State  `json:"state,omitempty"`
-	Model *string `json:"model,omitempty"`
+	State        *State  `json:"state,omitempty"`
+	Model        *string `json:"model,omitempty"`
+	Conversation *string `json:"conversation,omitempty"`
+	Limited      *bool   `json:"limited,omitempty"`
+	// Settled says that nothing goes on in the background and nothing is
+	// scheduled. It goes with the state.
+	Settled *bool `json:"settled,omitempty"`
 }
 
 // Program names a client or a daemon build.
@@ -246,10 +273,14 @@ type HelloParams struct {
 }
 
 type HelloResult struct {
-	Protocol int     `json:"protocol"`
-	ClientID string  `json:"clientId"`
-	Daemon   Program `json:"daemon"`
-	Host     Host    `json:"host"`
+	TaskAgents   []string `json:"taskAgents,omitempty"`
+	RunSlots     int      `json:"runSlots,omitempty"`
+	StoreID      string   `json:"storeId,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Protocol     int      `json:"protocol"`
+	ClientID     string   `json:"clientId"`
+	Daemon       Program  `json:"daemon"`
+	Host         Host     `json:"host"`
 }
 
 type SessionListResult struct {
@@ -257,16 +288,38 @@ type SessionListResult struct {
 }
 
 type SessionCreateParams struct {
-	Cwd     string            `json:"cwd"`
-	Cols    int               `json:"cols"`
-	Rows    int               `json:"rows"`
-	Command []string          `json:"command,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	Name    string            `json:"name,omitempty"`
+	ClaudeStatusLine bool              `json:"claudeStatusLine,omitempty"`
+	Cwd              string            `json:"cwd"`
+	Cols             int               `json:"cols"`
+	Rows             int               `json:"rows"`
+	Command          []string          `json:"command,omitempty"`
+	Task             *string           `json:"task,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Name             string            `json:"name,omitempty"`
+	// Account is the ID of the account to use, or "" for the one set for cwd.
+	Account string `json:"account,omitempty"`
+}
+
+// SessionSleepParams has the minutes an agent rests before it is put to sleep,
+// or 0 to never do that.
+type SessionSleepParams struct {
+	Minutes int `json:"minutes"`
 }
 
 type SessionResult struct {
 	Session Session `json:"session"`
+}
+
+type SessionQuestion struct {
+	ID      string `json:"id"`
+	Message string `json:"message"`
+	Waiting bool   `json:"waiting"`
+}
+
+type SessionAnswerParams struct {
+	SessionID  string `json:"sessionId"`
+	DecisionID string `json:"decisionId"`
+	Choice     string `json:"choice"`
 }
 
 type SessionRenameParams struct {
@@ -277,6 +330,11 @@ type SessionRenameParams struct {
 type SessionRestartParams struct {
 	SessionID string   `json:"sessionId"`
 	Command   []string `json:"command,omitempty"`
+	// Account is the ID of the account to use from now on, or "" to keep the
+	// one there is.
+	Account string `json:"account,omitempty"`
+	// Resume goes on with the session's conversation.
+	Resume bool `json:"resume,omitempty"`
 }
 
 // SessionIDParams is the params of session.close and the data of
@@ -306,31 +364,6 @@ type TerminalResizeParams struct {
 	Rows    int    `json:"rows"`
 }
 
-// NetworkInterface is a network interface other machines could reach the
-// daemon over.
-type NetworkInterface struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Tailscale bool     `json:"tailscale"`
-	Addresses []string `json:"addresses"`
-	Shared    bool     `json:"shared"`
-	// Fixed is true when the daemon was started to listen there, so that
-	// sharing cannot be turned off.
-	Fixed bool `json:"fixed"`
-	// Error is why the daemon does not listen there although it should, or "".
-	Error string `json:"error"`
-}
-
-// NetworkResult is the result of network.list and network.share.
-type NetworkResult struct {
-	Port       int                `json:"port"`
-	Interfaces []NetworkInterface `json:"interfaces"`
-}
-
-type NetworkShareParams struct {
-	Interfaces []string `json:"interfaces"`
-}
-
 // Project is a git repository the daemon has been told about.
 type Project struct {
 	ID        string     `json:"id"`
@@ -347,6 +380,9 @@ type Worktree struct {
 	Main   bool    `json:"main"`
 	// Title says what is being worked on there, or is "".
 	Title string `json:"title"`
+	// Foreign says that it was made without Worky, and that nobody has worked
+	// in it here.
+	Foreign bool `json:"foreign,omitempty"`
 }
 
 type ProjectListResult struct {
@@ -389,6 +425,11 @@ type WorktreeRenameParams struct {
 	Title     string `json:"title"`
 }
 
+type WorktreeKeepParams struct {
+	ProjectID string `json:"projectId"`
+	Path      string `json:"path"`
+}
+
 type WorktreeRemoveParams struct {
 	ProjectID string `json:"projectId"`
 	Path      string `json:"path"`
@@ -409,6 +450,10 @@ type FsEntry struct {
 	Name string   `json:"name"`
 	Type FileType `json:"type"`
 	Link bool     `json:"link"`
+	// Repo is true for a directory that holds a Git checkout. Branch is
+	// the branch it is on, and empty when it is on none.
+	Repo   bool   `json:"repo,omitempty"`
+	Branch string `json:"branch,omitempty"`
 }
 
 type FsRootsResult struct {

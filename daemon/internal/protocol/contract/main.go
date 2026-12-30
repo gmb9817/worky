@@ -26,48 +26,153 @@ type none struct{}
 
 // methods has the params and the result of every method.
 var methods = map[string][2]any{
-	p.MethodHello:          {p.HelloParams{}, p.HelloResult{}},
-	p.MethodDaemonStop:     {none{}, none{}},
-	p.MethodSessionList:    {none{}, p.SessionListResult{}},
-	p.MethodSessionCreate:  {p.SessionCreateParams{}, p.SessionResult{}},
-	p.MethodSessionRename:  {p.SessionRenameParams{}, none{}},
-	p.MethodSessionRestart: {p.SessionRestartParams{}, p.SessionResult{}},
-	p.MethodSessionClose:   {p.SessionIDParams{}, none{}},
-	p.MethodTerminalAttach: {p.TerminalAttachParams{}, p.TerminalAttachResult{}},
-	p.MethodTerminalDetach: {p.TerminalDetachParams{}, none{}},
-	p.MethodTerminalResize: {p.TerminalResizeParams{}, none{}},
-	p.MethodNetworkList:    {none{}, p.NetworkResult{}},
-	p.MethodNetworkShare:   {p.NetworkShareParams{}, p.NetworkResult{}},
-	p.MethodProjectList:    {none{}, p.ProjectListResult{}},
-	p.MethodProjectAdd:     {p.ProjectAddParams{}, p.ProjectResult{}},
-	p.MethodProjectRename:  {p.ProjectRenameParams{}, none{}},
-	p.MethodProjectRemove:  {p.ProjectIDParams{}, none{}},
-	p.MethodWorktreeCreate: {p.WorktreeCreateParams{}, p.WorktreeResult{}},
-	p.MethodWorktreeRename: {p.WorktreeRenameParams{}, none{}},
-	p.MethodWorktreeRemove: {p.WorktreeRemoveParams{}, none{}},
-	p.MethodFsRoots:        {none{}, p.FsRootsResult{}},
-	p.MethodFsList:         {p.FsPathParams{}, p.FsListResult{}},
-	p.MethodFsStat:         {p.FsPathParams{}, p.FsStatResult{}},
-	p.MethodFsRead:         {p.FsReadParams{}, p.FsReadResult{}},
-	p.MethodFsWrite:        {p.FsWriteParams{}, p.FsWriteResult{}},
-	p.MethodFsMkdir:        {p.FsPathParams{}, none{}},
-	p.MethodFsRename:       {p.FsRenameParams{}, none{}},
-	p.MethodFsRemove:       {p.FsRemoveParams{}, none{}},
-	p.MethodFsWatch:        {p.FsPathParams{}, p.FsWatchResult{}},
-	p.MethodFsUnwatch:      {p.FsUnwatchParams{}, none{}},
-	p.MethodFsSearch:       {p.FsSearchParams{}, p.FsSearchResult{}},
-	p.MethodGitStatus:      {p.GitPathParams{}, p.GitStatusResult{}},
-	p.MethodGitStage:       {p.GitFilesParams{}, none{}},
-	p.MethodGitUnstage:     {p.GitFilesParams{}, none{}},
-	p.MethodGitCommit:      {p.GitCommitParams{}, p.GitCommitResult{}},
-	p.MethodGitDiff:        {p.GitDiffParams{}, p.GitDiffResult{}},
-	p.MethodGitDiscard:     {p.GitFilesParams{}, none{}},
-	p.MethodGitBranches:    {p.GitPathParams{}, p.GitBranchesResult{}},
-	p.MethodGitFetch:       {p.GitPathParams{}, none{}},
-	p.MethodGitPull:        {p.GitPathParams{}, none{}},
-	p.MethodGitPush:        {p.GitPathParams{}, none{}},
-	p.MethodGitWatch:       {p.GitPathParams{}, p.GitWatchParams{}},
-	p.MethodGitUnwatch:     {p.GitWatchParams{}, none{}},
+	p.MethodHello:                 {p.HelloParams{}, p.HelloResult{}},
+	p.MethodDaemonStop:            {none{}, none{}},
+	p.MethodSessionList:           {none{}, p.SessionListResult{}},
+	p.MethodSessionCreate:         {p.SessionCreateParams{}, p.SessionResult{}},
+	p.MethodSessionAnswer:         {p.SessionAnswerParams{}, none{}},
+	p.MethodSessionRename:         {p.SessionRenameParams{}, none{}},
+	p.MethodSessionRestart:        {p.SessionRestartParams{}, p.SessionResult{}},
+	p.MethodSessionClose:          {p.SessionIDParams{}, none{}},
+	p.MethodSessionSleep:          {p.SessionSleepParams{}, none{}},
+	p.MethodTerminalAttach:        {p.TerminalAttachParams{}, p.TerminalAttachResult{}},
+	p.MethodTerminalDetach:        {p.TerminalDetachParams{}, none{}},
+	p.MethodTerminalResize:        {p.TerminalResizeParams{}, none{}},
+	p.MethodProjectList:           {none{}, p.ProjectListResult{}},
+	p.MethodProjectAdd:            {p.ProjectAddParams{}, p.ProjectResult{}},
+	p.MethodProjectRename:         {p.ProjectRenameParams{}, none{}},
+	p.MethodProjectRemove:         {p.ProjectIDParams{}, none{}},
+	p.MethodWorktreeCreate:        {p.WorktreeCreateParams{}, p.WorktreeResult{}},
+	p.MethodWorktreeRename:        {p.WorktreeRenameParams{}, none{}},
+	p.MethodWorktreeKeep:          {p.WorktreeKeepParams{}, none{}},
+	p.MethodWorktreeRemove:        {p.WorktreeRemoveParams{}, none{}},
+	p.MethodFsRoots:               {none{}, p.FsRootsResult{}},
+	p.MethodFsList:                {p.FsPathParams{}, p.FsListResult{}},
+	p.MethodFsStat:                {p.FsPathParams{}, p.FsStatResult{}},
+	p.MethodFsRead:                {p.FsReadParams{}, p.FsReadResult{}},
+	p.MethodFsWrite:               {p.FsWriteParams{}, p.FsWriteResult{}},
+	p.MethodFsMkdir:               {p.FsPathParams{}, none{}},
+	p.MethodFsRename:              {p.FsRenameParams{}, none{}},
+	p.MethodFsRemove:              {p.FsRemoveParams{}, none{}},
+	p.MethodFsWatch:               {p.FsPathParams{}, p.FsWatchResult{}},
+	p.MethodFsUnwatch:             {p.FsUnwatchParams{}, none{}},
+	p.MethodFsSearch:              {p.FsSearchParams{}, p.FsSearchResult{}},
+	p.MethodGitStatus:             {p.GitPathParams{}, p.GitStatusResult{}},
+	p.MethodGitStage:              {p.GitFilesParams{}, none{}},
+	p.MethodGitUnstage:            {p.GitFilesParams{}, none{}},
+	p.MethodGitCommit:             {p.GitCommitParams{}, p.GitCommitResult{}},
+	p.MethodGitDiff:               {p.GitDiffParams{}, p.GitDiffResult{}},
+	p.MethodGitDiscard:            {p.GitFilesParams{}, none{}},
+	p.MethodGitBranches:           {p.GitPathParams{}, p.GitBranchesResult{}},
+	p.MethodGitFetch:              {p.GitPathParams{}, none{}},
+	p.MethodGitPull:               {p.GitPathParams{}, none{}},
+	p.MethodGitPush:               {p.GitPathParams{}, none{}},
+	p.MethodGitWatch:              {p.GitPathParams{}, p.GitWatchParams{}},
+	p.MethodGitUnwatch:            {p.GitWatchParams{}, none{}},
+	p.MethodRunCreate:             {command("plan"), p.RunReceipt{}},
+	p.MethodRunExtend:             {command("runId expectedSeq tasks joinInto?"), p.RunReceipt{}},
+	p.MethodRunStart:              {command("runId expectedSeq"), p.RunReceipt{}},
+	p.MethodRunCancel:             {command("runId expectedSeq"), p.RunReceipt{}},
+	p.MethodRunRelease:            {command("runId expectedSeq"), p.RunReceipt{}},
+	p.MethodTaskRetry:             {command(attempt), p.RunReceipt{}},
+	p.MethodAttemptReport:         {command(attempt + " message?"), p.RunReceipt{}},
+	p.MethodAttemptAsk:            {command(attempt + " message"), p.RunReceipt{}},
+	p.MethodAttemptResolveUnknown: {command(attempt + " message"), p.RunReceipt{}},
+	p.MethodDecisionResolve:       {command(attempt + " decisionId artifactId? choice"), p.RunReceipt{}},
+	p.MethodRunSubscribe:          {none{}, none{}},
+	p.MethodRunGet:                {query("runId"), p.Run{}},
+	p.MethodRunList:               {query("projectId? before? openOnly?"), p.RunListResult{}},
+	p.MethodRunEvents:             {query("runId afterSeq"), p.RunEventsResult{}},
+	p.MethodCommandGet:            {query("commandId"), p.RunReceipt{}},
+	p.MethodAttemptGet:            {query("runId attemptId"), p.Attempt{}},
+	p.MethodFsSave:                {p.FsSaveParams{}, p.FsWriteResult{}},
+	p.MethodHostInfo:              {none{}, p.HostInfo{}},
+	p.MethodProjectInspect:        {p.ProjectAddParams{}, p.Repository{}},
+	p.MethodProjectInit:           {p.ProjectInitParams{}, p.ProjectResult{}},
+	p.MethodProjectClone:          {p.ProjectCloneParams{}, p.ProjectResult{}},
+	p.MethodGitRemote:             {p.GitRemoteParams{}, p.GitRemote{}},
+	p.MethodGitRemoteAdd:          {p.GitRemoteAddParams{}, none{}},
+	p.MethodGitSync:               {p.GitSyncParams{}, p.GitSyncResult{}},
+	p.MethodUsageCodex:            {none{}, p.RateLimits{}},
+	p.MethodUsageAgy:              {none{}, p.RateLimits{}},
+	p.MethodAccountList:           {p.AccountListParams{}, p.AccountListResult{}},
+	p.MethodAccountAdd:            {p.AccountAddParams{}, p.AccountResult{}},
+	p.MethodAccountRename:         {p.AccountRenameParams{}, none{}},
+	p.MethodAccountRemove:         {p.AccountRemoveParams{}, none{}},
+	p.MethodAccountSetDefault:     {p.AccountSetDefaultParams{}, none{}},
+	p.MethodAccountUsage:          {p.AccountIDParams{}, p.AccountUsage{}},
+	p.MethodSessionMove:           {p.SessionMoveParams{}, p.SessionResult{}},
+	p.MethodAgentSubscribe:        {none{}, none{}},
+	p.MethodAgentOpen:             {p.AgentOpenParams{}, p.AgentOpenResult{}},
+	p.MethodAgentMore:             {p.AgentMoreParams{}, p.AgentMoreResult{}},
+	p.MethodAgentClose:            {p.AgentViewParams{}, none{}},
+	p.MethodAgentRead:             {p.AgentReadParams{}, p.AgentReadResult{}},
+	p.MethodAgentFollow:           {p.AgentFollowParams{}, p.AgentOutput{}},
+	p.MethodAgentUnfollow:         {p.AgentFollowParams{}, none{}},
+	p.MethodAgentAnswer:           {p.AgentAnswerParams{}, none{}},
+	p.MethodAgentHandBack:         {p.AgentHandBackParams{}, none{}},
+	p.MethodAgentSend:             {p.AgentSendParams{}, p.AgentSendResult{}},
+	p.MethodAgentTakeBack:         {p.AgentTakeBackParams{}, p.AgentTakeBackResult{}},
+	p.MethodAgentInterrupt:        {p.AgentInterruptParams{}, none{}},
+	p.MethodAgentSetMode:          {p.AgentSetModeParams{}, none{}},
+	p.MethodAgentSetModel:         {p.AgentSetModelParams{}, none{}},
+	p.MethodAgentCommands:         {p.AgentCommandsParams{}, p.AgentCommandsResult{}},
+	p.MethodTeamList:              {p.TeamListParams{}, p.TeamListResult{}},
+	p.MethodTeamGet:               {p.TeamGetParams{}, p.TeamDelta{}},
+	p.MethodTeamCreate:            {p.TeamCreateParams{}, p.TeamResult{}},
+	p.MethodTeamInvite:            {p.TeamInviteParams{}, p.TeamInviteResult{}},
+	p.MethodTeamJoin:              {p.TeamJoinParams{}, p.TeamResult{}},
+	p.MethodTeamLeave:             {p.TeamIDParams{}, none{}},
+	p.MethodTeamRemoveMember:      {p.TeamMemberParams{}, none{}},
+	p.MethodTeamLink:              {p.TeamLinkParams{}, none{}},
+	p.MethodTeamDo:                {p.TeamDoParams{}, p.TeamDoResult{}},
+	p.MethodTeamDiscard:           {p.TeamDiscardParams{}, none{}},
+	p.MethodTeamHost:              {p.TeamIDParams{}, p.TeamResult{}},
+	p.MethodDeviceList:            {none{}, p.DeviceListResult{}},
+	p.MethodDeviceLink:            {none{}, p.DeviceLinkResult{}},
+	p.MethodDeviceUnlink:          {p.DeviceLinkParams{}, none{}},
+	p.MethodDeviceConnect:         {p.DeviceLinkParams{}, p.DeviceResult{}},
+	p.MethodDeviceRename:          {p.DeviceRenameParams{}, none{}},
+	p.MethodDeviceRemove:          {p.DeviceRemoveParams{}, none{}},
+	p.MethodFolderRecent:          {p.FolderRecentParams{}, p.FolderListResult{}},
+	p.MethodFolderFind:            {p.FolderFindParams{}, p.FolderListResult{}},
+	p.MethodFolderScan:            {p.FolderScanParams{}, p.FolderListResult{}},
+	p.MethodFolderStop:            {none{}, none{}},
+}
+
+// Each run method accepts a subset of the shared command or query envelope.
+// Pick the fields by their JSON names, preserving their actual Go wire types.
+type selection struct {
+	envelope any
+	fields   string
+}
+
+const attempt = "runId taskId attemptId generation"
+
+func command(fields string) selection {
+	return selection{p.RunCommand{}, "storeId commandId " + fields}
+}
+func query(fields string) selection { return selection{p.RunQuery{}, fields} }
+
+func (d describer) params(v any) any {
+	s, ok := v.(selection)
+	if !ok {
+		return d.shape(reflect.TypeOf(v))
+	}
+	all := d.shape(reflect.TypeOf(s.envelope)).(map[string]any)
+	out := map[string]any{}
+	for _, field := range strings.Fields(s.fields) {
+		name := strings.TrimSuffix(field, "?")
+		value, ok := all[name]
+		if !ok {
+			value, ok = all[name+"?"]
+		}
+		if !ok {
+			panic("unknown parameter " + name)
+		}
+		out[field] = value
+	}
+	return out
 }
 
 // events has the data of every event.
@@ -80,6 +185,15 @@ var events = map[string]any{
 	p.EventProjectRemoved: p.ProjectIDParams{},
 	p.EventFsChanged:      p.FsChanged{},
 	p.EventGitChanged:     p.GitWatchParams{},
+	p.EventRunChanged:     p.RunReceipt{},
+	p.EventAccountChanged: p.AccountListResult{},
+	p.EventAgentChanged:   p.AgentChanged{},
+	p.EventAgentOutput:    p.AgentOutput{},
+	p.EventTeamChanged:    p.TeamResult{},
+	p.EventTeamRemoved:    p.TeamIDParams{},
+	p.EventDeviceChanged:  p.DeviceListResult{},
+	p.EventDeviceJoined:   p.DeviceResult{},
+	p.EventFolderFound:    p.FolderFound{},
 }
 
 // types are the messages that are neither, by their names in TypeScript.
@@ -95,6 +209,7 @@ var numbers = map[string]int{
 	"PROTOCOL_VERSION":     p.MaxVersion,
 	"MAX_FILE_CHUNK":       p.MaxFileChunk,
 	"MAX_FRAME_PAYLOAD":    p.MaxFramePayload,
+	"MAX_AGENT_MESSAGE":    p.MaxAgentMessage,
 }
 
 func main() {
@@ -123,6 +238,9 @@ func run() error {
 			return fmt.Errorf("%s is not in the list of events", c.name)
 		}
 	}
+	statuses := slices.Concat(d.values["RunStatus"], d.values["TaskStatus"])
+	slices.Sort(statuses)
+	d.values["EventStatus"] = slices.Compact(statuses)
 
 	out := struct {
 		Comment string         `json:"comment"`
@@ -135,7 +253,7 @@ func run() error {
 		Methods: map[string]any{}, Events: map[string]any{}, Types: map[string]any{}, Numbers: numbers,
 	}
 	for name, sides := range methods {
-		out.Methods[name] = map[string]any{"params": d.shape(reflect.TypeOf(sides[0])), "result": d.shape(reflect.TypeOf(sides[1]))}
+		out.Methods[name] = map[string]any{"params": d.params(sides[0]), "result": d.shape(reflect.TypeOf(sides[1]))}
 	}
 	for name, data := range events {
 		out.Events[name] = d.shape(reflect.TypeOf(data))
@@ -179,7 +297,7 @@ func (d describer) shape(t reflect.Type) any {
 		return map[string]any{"oneOf": values}
 	case reflect.Bool:
 		return "boolean"
-	case reflect.Int, reflect.Int64, reflect.Uint32, reflect.Uint64:
+	case reflect.Int, reflect.Int64, reflect.Uint32, reflect.Uint64, reflect.Float64:
 		return "number"
 	case reflect.Pointer:
 		return map[string]any{"nullable": d.shape(t.Elem())}
@@ -198,6 +316,10 @@ func (d describer) shape(t reflect.Type) any {
 			f := t.Field(i)
 			name, option, _ := strings.Cut(f.Tag.Get("json"), ",")
 			typ := f.Type
+			if f.Anonymous && name == "" && typ.Kind() == reflect.Struct {
+				maps.Copy(fields, d.shape(typ).(map[string]any))
+				continue
+			}
 			switch option {
 			case "":
 			case "omitempty":

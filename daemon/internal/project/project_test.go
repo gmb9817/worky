@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -542,6 +543,9 @@ func TestWorktreeOf(t *testing.T) {
 		if got := m.WorktreeOf(path); got != want {
 			t.Errorf("WorktreeOf(%q) = %q, want %q", path, got, want)
 		}
+		if got := m.ProjectOf(path); (got == p.ID) != (want != "") || got != "" && got != p.ID {
+			t.Errorf("ProjectOf(%q) = %q", path, got)
+		}
 	}
 
 	if perr := m.Remove(p.ID); perr != nil {
@@ -549,6 +553,45 @@ func TestWorktreeOf(t *testing.T) {
 	}
 	if got := m.WorktreeOf(deep); got != "" {
 		t.Errorf("after the project is removed, WorktreeOf = %q", got)
+	}
+}
+
+// What depends on the project, such as the account an agent gets, must not
+// change because git gives no answer for a while.
+func TestProjectOfWhileGitGivesNoAnswer(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "projects.json")
+	repo := newRepo(t, "app")
+	m, _ := openFile(t, file, false)
+	p, perr := m.Add(repo)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	wt, perr := m.CreateWorktree(protocol.WorktreeCreateParams{ProjectID: p.ID, Branch: "beside"})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if err := os.Rename(filepath.Join(repo, ".git"), filepath.Join(repo, "git")); err != nil {
+		t.Fatal(err)
+	}
+	of, _ := m.find(p.ID)
+	m.refresh(of)
+	if got := m.WorktreeOf(wt.Path); got != "" {
+		t.Fatalf("git still answers: %q", got)
+	}
+	for _, path := range []string{p.Path, wt.Path} {
+		if got := m.ProjectOf(path); got != p.ID {
+			t.Errorf("ProjectOf(%q) = %q", path, got)
+		}
+	}
+	m.Close()
+
+	// Nothing but its own path is known of one that was never read.
+	m, _ = openFile(t, file, false)
+	if got := m.ProjectOf(filepath.Join(p.Path, "a", "b")); got != p.ID {
+		t.Errorf("in a repository that was never read: %q", got)
+	}
+	if got := m.ProjectOf(filepath.Dir(p.Path)); got != "" {
+		t.Errorf("beside it: %q", got)
 	}
 }
 
@@ -746,6 +789,86 @@ func TestWorktreeTitles(t *testing.T) {
 	}
 }
 
+// A repository can hold many worktrees that other tools made. They are told
+// apart until somebody works in them here.
+func TestForeignWorktrees(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "projects.json")
+	repo := newRepo(t, "app")
+	elsewhere := tempDir(t)
+	for _, name := range []string{"one", "two", "three"} {
+		run(t, repo, "worktree", "add", "-b", name, filepath.Join(elsewhere, name))
+	}
+	// One that Worky made before it kept a note of it.
+	run(t, repo, "worktree", "add", "-b", "older", filepath.Join(repo+".worktrees", "older"))
+	m, events := openFile(t, file, false)
+	p, perr := m.Add(repo)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	expect := func(what, want string) {
+		t.Helper()
+		var foreign []string
+		for _, wt := range m.List()[0].Worktrees {
+			if wt.Foreign {
+				foreign = append(foreign, *wt.Branch)
+			}
+		}
+		slices.Sort(foreign)
+		if got := strings.Join(foreign, " "); got != want {
+			t.Errorf("%s: %q are foreign, want %q", what, got, want)
+		}
+	}
+	at := func(branch string) string {
+		t.Helper()
+		for _, wt := range m.List()[0].Worktrees {
+			if wt.Branch != nil && *wt.Branch == branch {
+				return wt.Path
+			}
+		}
+		t.Fatalf("no worktree has %s checked out", branch)
+		return ""
+	}
+	expect("a new project", "one three two")
+
+	before := events.count(protocol.EventProjectUpdated)
+	for range 2 {
+		if perr := m.KeepWorktree(p.ID, at("one")); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	if n := events.count(protocol.EventProjectUpdated) - before; n != 1 {
+		t.Errorf("%d updates for one change", n)
+	}
+	expect("one was opened", "three two")
+	if perr := m.KeepWorktree(p.ID, filepath.Join(elsewhere, "nowhere")); perr == nil || perr.Code != protocol.ErrNotFound {
+		t.Errorf("keeping nothing: %v", perr)
+	}
+
+	// A name counts as well, and still does when it is taken back.
+	for _, name := range []string{"Second", ""} {
+		if perr := m.RenameWorktree(p.ID, at("two"), name); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	expect("one was renamed", "three")
+
+	// Those made here are not foreign, wherever they are.
+	for branch, path := range map[string]string{"four": "", "five": filepath.Join(elsewhere, "five")} {
+		wt, perr := m.CreateWorktree(protocol.WorktreeCreateParams{ProjectID: p.ID, Branch: branch, Path: path})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if wt.Foreign {
+			t.Errorf("%s was made here", branch)
+		}
+	}
+	expect("two were made", "three")
+
+	m.Close()
+	m, _ = openFile(t, file, false)
+	expect("after a restart", "three")
+}
+
 // Reading the repositories at the start drops the titles of worktrees that
 // are gone, and saves the list. Every project has to be in it by then.
 func TestOpenKeepsEveryProject(t *testing.T) {
@@ -831,5 +954,70 @@ func TestRemoveWhileReading(t *testing.T) {
 	}
 	if soon(func() bool { stuck.refreshMu.Lock(); stuck.refreshMu.Unlock(); return true }) {
 		t.Error("something that hangs was waited for")
+	}
+}
+
+// A worktree whose directory is missing may be on a drive that is away. Making
+// a worktree for another branch leaves it on git's books, and it is listed
+// again once it is back.
+func TestWorktreeThatIsAwayAndBack(t *testing.T) {
+	checkOften(t)
+	m, events := open(t, false)
+	p, perr := m.Add(newRepo(t, "app"))
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	away, perr := m.CreateWorktree(protocol.WorktreeCreateParams{ProjectID: p.ID, Branch: "away"})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	fix, perr := m.CreateWorktree(protocol.WorktreeCreateParams{ProjectID: p.ID, Branch: "fix"})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	listed := func(what string) bool {
+		return strings.Contains(describe(events.project(p.ID).Worktrees), what)
+	}
+
+	held := away.Path + ".held"
+	if err := os.Rename(away.Path, held); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(fix.Path); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both worktrees to be dropped from the project", func() bool {
+		return !listed("away=") && !listed("fix=")
+	})
+	if _, perr := m.CreateWorktree(protocol.WorktreeCreateParams{ProjectID: p.ID, Branch: "fix"}); perr != nil {
+		t.Fatalf("a worktree for the branch again: %v", perr)
+	}
+
+	if err := os.Rename(held, away.Path); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(t, away.Path, "rev-parse", "--abbrev-ref", "HEAD"); got != "away" {
+		t.Errorf("the worktree that was away has %q checked out", got)
+	}
+	eventually(t, "the worktree that is back to be listed", func() bool { return listed("away=away") })
+}
+
+// A repository made with --separate-git-dir has its own directory anywhere,
+// and git then lists that directory as the main worktree.
+func TestRepositoryWithItsDirectoryElsewhere(t *testing.T) {
+	dir := tempDir(t)
+	tree, store := filepath.Join(dir, "app"), filepath.Join(dir, "store.git")
+	run(t, dir, "init", "--separate-git-dir", store, tree)
+	commit(t, tree, "a", "first")
+
+	l, err := listWorktrees(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameFile(l.main, tree) || len(l.worktrees) != 1 || !sameFile(l.worktrees[0].Path, tree) || !l.worktrees[0].Main {
+		t.Errorf("listing = %+v, want the main worktree at %s", l, tree)
+	}
+	if len(l.known) != 1 || l.known[0] != l.main {
+		t.Errorf("known = %v, want %s", l.known, l.main)
 	}
 }
