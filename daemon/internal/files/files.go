@@ -118,7 +118,9 @@ func Checkout(dir string, follow func(git string) bool) (git, branch string, rep
 		return "", "", false
 	}
 	branch, ok := strings.CutPrefix(head, "ref: refs/heads/")
-	if !ok {
+	// With reftable the file only stands in for a HEAD, and names a branch
+	// that cannot be. Which one is checked out is not in a file to read.
+	if !ok || branch == ".invalid" {
 		return git, "", true
 	}
 	return git, branch, true
