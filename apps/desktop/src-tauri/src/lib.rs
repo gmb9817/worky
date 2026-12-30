@@ -3,6 +3,8 @@ mod desktop;
 #[cfg(windows)]
 mod minimised;
 mod mobile;
+#[cfg(windows)]
+mod update;
 use std::path::PathBuf;
 use tauri::Manager;
 
@@ -98,26 +100,36 @@ async fn local_connection(app: tauri::AppHandle) -> Result<(String, String), Str
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(mobile::Mobile::default())
         .setup(|app| {
             mobile::restore(app.handle());
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            local_connection,
-            mobile::mobile_command,
-            desktop::choose_directory,
-            desktop::forget_host_secret
-        ])
-        .on_window_event(|_window, _event| {
-            #[cfg(windows)]
-            if matches!(_event, tauri::WindowEvent::Resized(_)) {
-                minimised::follow(_window);
-            }
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        });
+    #[cfg(windows)]
+    let app = app
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::Found::default());
+    app.invoke_handler(tauri::generate_handler![
+        local_connection,
+        mobile::mobile_command,
+        desktop::choose_directory,
+        desktop::forget_host_secret,
+        #[cfg(windows)]
+        update::check_update,
+        #[cfg(windows)]
+        update::download_update,
+        #[cfg(windows)]
+        update::install_update
+    ])
+    .on_window_event(|_window, _event| {
+        #[cfg(windows)]
+        if matches!(_event, tauri::WindowEvent::Resized(_)) {
+            minimised::follow(_window);
+        }
+    })
+    .run(tauri::generate_context!())
+    .expect("error while running tauri application");
 }

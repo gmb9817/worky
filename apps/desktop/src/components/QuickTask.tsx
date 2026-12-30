@@ -4,6 +4,7 @@ import { LAUNCHERS } from "../lib/agents.ts";
 import { t } from "../lib/i18n.ts";
 import { describeStart, fresh, shortName, starts, takesRequest } from "../lib/launch.ts";
 import { parallelEdits, type Workspace } from "../lib/store.ts";
+import { useUnsent } from "../lib/unsent.ts";
 import { Chip } from "./Form.tsx";
 import { AgentMark, Icon } from "./Icons.tsx";
 import { launch, StartOptions, useStart } from "./Options.tsx";
@@ -28,6 +29,7 @@ export function QuickTask({ ws }: { ws: Workspace }) {
   const start = picked.value;
   const kind = LAUNCHERS.find((l) => l.id === start.agent)!;
   const text = prompt.trim();
+  useUnsent(text);
   const accepts = takesRequest(host, start);
   // A plan has no account of its own, so one that was picked keeps it in one session.
   const parallel = accepts && !start.account ? parallelEdits(host, text) : undefined;
