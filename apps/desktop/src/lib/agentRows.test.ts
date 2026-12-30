@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { AgentStep, AgentTask, AgentTool } from "@worky/protocol";
 
-import { agentsWords, asideOf, headOf, rowsOf, sameRow, taskWords } from "./agentRows.ts";
+import { agentsWords, asideOf, headOf, inColumns, lineOf, rowsOf, sameRow, taskWords } from "./agentRows.ts";
 import { setLang } from "./i18n.ts";
 
 const start = Date.UTC(2026, 0, 1);
@@ -24,6 +24,19 @@ test("reads in a row are one line, and so are subagents", () => {
   assert.deepEqual(shape([read(), tool("read", {}, { state: "running" })]), ["reads2"]);
   // With everything shown each has its own line, and the quiet ones are there.
   assert.deepEqual(shape([read(), tool("hook", {}, { quiet: true }), read()], true), ["read", "hook", "read"]);
+});
+
+test("a line is told apart by who speaks and by what is done", () => {
+  const lines = (items: Parameters<typeof rowsOf>[0]) => rowsOf(items).map(lineOf);
+  assert.deepEqual(lines([step({ kind: "prompt" }), step({ kind: "command" }), step({}), tool("command")]), ["mine", "mine", "says", "does"]);
+  // Several in one line are something it did as well.
+  assert.deepEqual(lines([tool("read"), tool("read"), tool("agent"), tool("agent")]), ["does", "does"]);
+  assert.deepEqual(lines([{ gap: "g", height: 40 }, step({ kind: "error" }), step({ kind: "compaction" })]), [undefined, undefined, undefined]);
+});
+
+test("a text in columns is told from one that is only written", () => {
+  for (const text of ["\tmodified:   a.ts", "src\n├── a.ts\n└── b.ts", "NAME   STATE\nweb    up", "| a | b |\n|---|---|", "let x = y;\n        ^", "+---+\n| a |", "Name:         web\nNamespace:    default", "src\n|-- a.ts\n|   `-- b.ts\n`-- c.ts"]) assert.ok(inColumns(text), text);
+  for (const text of ["", "Fix the refund.  Then test it.\nThat is all.  Thanks.", "환불 흐름을 봐 줘\n- 금액\n  - 일부", "one  slip", "a | b", "if (a) {\n  b();\n}", "First:  the form.\nThen:  the tests.", "- a\n--flag"]) assert.ok(!inColumns(text), text);
 });
 
 test("a line keeps its name while more joins it, and is drawn again only then", () => {
